@@ -1,0 +1,52 @@
+param([switch]$SkipInstall)
+$ErrorActionPreference = "Stop"
+$ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PythonVenv = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+$RuntimeDir = Join-Path $ProjectRoot "storage\runtime"
+$LogDir = Join-Path $ProjectRoot "storage\logs"
+$PidFile = Join-Path $RuntimeDir "processes.json"
+New-Item -ItemType Directory -Force -Path $RuntimeDir,$LogDir | Out-Null
+
+if (-not (Test-Path $PythonVenv)) {
+    if ($SkipInstall) { throw "Python environment missing. Run py -3.12 -m venv .venv and install backend requirements first." }
+    py -3.12 -m venv (Join-Path $ProjectRoot ".venv")
+}
+if (-not $SkipInstall) {
+    & $PythonVenv -m pip install -r (Join-Path $ProjectRoot "backend\requirements.txt")
+    if ($LASTEXITCODE -ne 0) { throw "Python dependency installation failed." }
+    if (-not (Test-Path (Join-Path $ProjectRoot "frontend\node_modules"))) {
+        Push-Location (Join-Path $ProjectRoot "frontend")
+        try { npm.cmd ci; if ($LASTEXITCODE -ne 0) { throw "Frontend dependency installation failed." } }
+        finally { Pop-Location }
+    }
+}
+if (-not (Test-Path (Join-Path $ProjectRoot "frontend\node_modules\vite\bin\vite.js"))) {
+    throw "Frontend dependencies are missing. Run .\start.ps1 to install them, or npm.cmd ci in frontend."
+}
+
+$ExistingApi = Get-NetTCPConnection -State Listen -LocalPort 8000 -ErrorAction SilentlyContinue
+if ($ExistingApi) { throw "Port 8000 is already in use. Stop the existing API service before starting." }
+$Port5173 = Get-NetTCPConnection -State Listen -LocalPort 5173 -ErrorAction SilentlyContinue
+$WebPort = if ($Port5173) { 5174 } else { 5173 }
+$ExistingWeb = Get-NetTCPConnection -State Listen -LocalPort $WebPort -ErrorAction SilentlyContinue
+if ($ExistingWeb) { throw "Ports 5173 and 5174 are already in use. Stop an existing frontend service before starting." }
+$Node = (Get-Command node.exe -ErrorAction Stop).Source
+$NodeMajor = [int](& $Node -p "process.versions.node.split('.')[0]")
+if ($NodeMajor -lt 20) { throw "Node.js 20 or newer is required (found major version $NodeMajor)." }
+$Vite = Join-Path $ProjectRoot "frontend\node_modules\vite\bin\vite.js"
+$BackendDir = Join-Path $ProjectRoot "backend"
+$ApiOut = Join-Path $LogDir "backend.out.log"
+$ApiErr = Join-Path $LogDir "backend.err.log"
+$WebOut = Join-Path $LogDir "frontend.out.log"
+$WebErr = Join-Path $LogDir "frontend.err.log"
+$Api = Start-Process -FilePath $PythonVenv -ArgumentList @("-m","uvicorn","app.main:app","--app-dir","`"$BackendDir`"","--host","127.0.0.1","--port","8000") -WorkingDirectory $ProjectRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput $ApiOut -RedirectStandardError $ApiErr
+$Web = Start-Process -FilePath $Node -ArgumentList @("`"$Vite`"","--host","127.0.0.1","--port","$WebPort","--strictPort") -WorkingDirectory (Join-Path $ProjectRoot "frontend") -WindowStyle Hidden -PassThru -RedirectStandardOutput $WebOut -RedirectStandardError $WebErr
+@{ backend_pid=$Api.Id; frontend_pid=$Web.Id; project_root=$ProjectRoot } | ConvertTo-Json | Set-Content -LiteralPath $PidFile -Encoding UTF8
+Start-Sleep -Seconds 2
+if ($Api.HasExited -or $Web.HasExited) {
+    & (Join-Path $ProjectRoot "stop.ps1")
+    throw "A service exited during startup. Review storage\logs for details."
+}
+Write-Output "Dashboard: http://127.0.0.1:$WebPort"
+Write-Output "API health: http://127.0.0.1:8000/api/health"
+Write-Output "Stop both services: .\stop.ps1"

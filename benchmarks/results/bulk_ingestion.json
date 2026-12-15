@@ -1,0 +1,43 @@
+{
+  "benchmark": "local synthetic file validation and SQLite ingestion",
+  "measured_at_local": "2026-12-15 17:03:57",
+  "notice": "No model inference; worker gate held closed. Throughput excludes client disk selection and model latency.",
+  "runs": [
+    {
+      "files": 10,
+      "elapsed_seconds": 0.295,
+      "images_per_second": 33.93,
+      "uploaded_bytes": 44372,
+      "provider_calls": 0,
+      "completed_api_inference": 0,
+      "queued_count": 10
+    },
+    {
+      "files": 100,
+      "elapsed_seconds": 2.96,
+      "images_per_second": 33.78,
+      "uploaded_bytes": 453032,
+      "provider_calls": 0,
+      "completed_api_inference": 0,
+      "queued_count": 100
+    },
+    {
+      "files": 500,
+      "elapsed_seconds": 15.266,
+      "images_per_second": 32.75,
+      "uploaded_bytes": 2296211,
+      "provider_calls": 0,
+      "completed_api_inference": 0,
+      "queued_count": 500
+    },
+    {
+      "files": 1000,
+      "elapsed_seconds": 26.876,
+      "images_per_second": 37.21,
+      "uploaded_bytes": 4609065,
+      "provider_calls": 0,
+      "completed_api_inference": 0,
+      "queued_count": 1000
+    }
+  ]
+}

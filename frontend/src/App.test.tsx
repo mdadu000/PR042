@@ -1,0 +1,92 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import App, { guidelineJobPath } from './App'
+
+const emptySettings = {
+  api_key_configured:false, primary_provider:'auto', primary_model:'nvidia:qwen/qwen4-35b-a3b', fallback_model:'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  max_concurrency:3, requests_per_minute:20, processing_mode:'automatic', enable_fallback_model:false,
+  provider_paused:false, max_batch_files:1000, max_batch_mb:2048,
+  usage:{requests_with_usage:0,prompt_tokens:0,completion_tokens:0,total_tokens:0},providers:[],
+}
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage',{getItem:vi.fn(()=>null),setItem:vi.fn(),removeItem:vi.fn(),clear:vi.fn()})
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(emptySettings), {status:200,headers:{'Content-Type':'application/json'}})))
+})
+afterEach(() => { cleanup();vi.unstubAllGlobals() })
+
+describe('single dashboard shell', () => {
+  it('shows the automatic workflow and a real empty progress state', async () => {
+    render(<App />)
+    expect(await screen.findByRole('heading',{name:/From archive to organized records/i})).toBeInTheDocument()
+    expect(screen.getByText('Automatic AI processing')).toBeInTheDocument()
+    expect(screen.getByText(/No statistics are shown until there is real processing data/i)).toBeInTheDocument()
+    expect(screen.getByText('Provider not configured')).toBeInTheDocument()
+  })
+
+  it('opens compact settings without exposing a key value', async () => {
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button',{name:'Open settings'}))
+    expect(await screen.findByRole('dialog',{name:'Provider settings'})).toBeInTheDocument()
+    expect(screen.getByText(/Add NVIDIA_API_KEY to the project \.env, then restart the backend/i)).toBeInTheDocument()
+    expect(screen.getByRole('button',{name:'Test connection'})).toBeDisabled()
+  })
+})
+
+describe('guideline project selection job identity',()=>{
+  it('rejects missing identifiers before constructing an API request',()=>{
+    for(const invalid of [undefined,null,'','   ','undefined',' undefined ','null','upload']){
+      expect(()=>guidelineJobPath(invalid,'select-project')).toThrow(/identifier is missing or invalid/i)
+    }
+    expect(guidelineJobPath('job-abc123','select-project')).toBe('/guidelines/jobs/job-abc123/select-project')
+  })
+
+  it('keeps the creation job id while polling and resumes the same job after project selection',async()=>{
+    const createdId='job-created-abc123'
+    let selected=false
+    let selectionRequest:{url:string;body:unknown}|null=null
+    const fetchMock=vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
+      const url=String(input)
+      if(url==='/api/settings')return new Response(JSON.stringify({...emptySettings,api_key_configured:true}),{status:200,headers:{'Content-Type':'application/json'}})
+      if(url===`/api/guidelines/jobs/${createdId}`){
+        const response=selected
+          ?{status:'ready',stage:'ready',percent:100,detail:'Guideline interpreted.',spec_id:'spec-ready',cached:false,spec:{fields:[{name:'Nom',type:'string',required:true}],rules:[],multiple_records_per_image:false,nested_and_repeating:false},json_schema:{}}
+          :{status:'awaiting_selection',stage:'awaiting_selection',percent:50,detail:'Choose a specification.',project_ids:['P14_042','P14_036']}
+        return new Response(JSON.stringify(response),{status:200,headers:{'Content-Type':'application/json'}})
+      }
+      if(url===`/api/guidelines/jobs/${createdId}/select-project`&&init?.method==='POST'){
+        selectionRequest={url,body:JSON.parse(String(init.body))};selected=true
+        return new Response(JSON.stringify({status:'processing',project_id:'P14_042'}),{status:200,headers:{'Content-Type':'application/json'}})
+      }
+      if(url==='/api/templates/inspect'&&init?.method==='POST')return new Response(JSON.stringify({template:{sheets:[{name:'Records',headers:['Name']} ]},suggested_mappings:[{field:'Nom',column:'Records!Name'}]}),{status:200,headers:{'Content-Type':'application/json'}})
+      return new Response(JSON.stringify({detail:`Unexpected request ${url}`}),{status:404,headers:{'Content-Type':'application/json'}})
+    })
+    vi.stubGlobal('fetch',fetchMock)
+    class UploadXHR {
+      upload:{onprogress:((event:ProgressEvent)=>void)|null}={onprogress:null}
+      status=200;responseText='';onload:(()=>void)|null=null;onerror:(()=>void)|null=null;onabort:(()=>void)|null=null
+      open(){}
+      send(){this.responseText=JSON.stringify({job_id:createdId,status:'queued'});queueMicrotask(()=>this.onload?.())}
+      abort(){this.onabort?.()}
+    }
+    vi.stubGlobal('XMLHttpRequest',UploadXHR)
+    render(<App />)
+    const input=document.getElementById('guideline-file') as HTMLInputElement
+    fireEvent.change(input,{target:{files:[new File(['rules'],'guide.txt',{type:'text/plain'})]}})
+    fireEvent.click(await screen.findByLabelText(/Authorize cloud processing for this batch/i))
+    fireEvent.click(screen.getByRole('button',{name:'Interpret guidelines'}))
+    expect(await screen.findByRole('combobox',{name:'Applicable project specification'})).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('combobox',{name:'Applicable project specification'}),{target:{value:'P14_042'}})
+    fireEvent.click(screen.getByRole('button',{name:'Use selected specification'}))
+    await waitFor(()=>expect(screen.getByText('1 fields detected')).toBeInTheDocument())
+    expect(selectionRequest).toEqual({url:`/api/guidelines/jobs/${createdId}/select-project`,body:{project_id:'P14_042'}})
+    expect(fetchMock.mock.calls.some(([url])=>String(url)===`/api/guidelines/jobs/${createdId}`)).toBe(true)
+    fireEvent.change(document.getElementById('template-file') as HTMLInputElement,{target:{files:[new File(['template'],'template.xlsx')]}})
+    fireEvent.click(await screen.findByRole('button',{name:'Suggest mappings'}))
+    expect(await screen.findByRole('combobox',{name:'Output column for Nom'})).toHaveValue('Records!Name')
+    const scans=document.querySelector('input[type="file"][multiple]') as HTMLInputElement
+    fireEvent.change(scans,{target:{files:[new File(['scan'],'scan.png',{type:'image/png'})]}})
+    expect(screen.getByRole('button',{name:'Start extraction'})).toBeEnabled()
+    expect(sessionStorage.getItem('historical-ai-guideline-job')).toBeNull()
+  })
+})

@@ -1,0 +1,167 @@
+{
+  "notice": "Synthetic test data only; names, dates and locations are invented. Handwriting-style files use a script font and are not samples of genuine historical handwriting.",
+  "cases": [
+    {
+      "id": "fr_print",
+      "language": "French",
+      "style": "printed",
+      "records": [
+        {
+          "record_id": "FR-001",
+          "name": "Élodie Martin",
+          "date": "14 mars 1890",
+          "location": "Lyon"
+        }
+      ],
+      "image": "fr_print.png",
+      "expected_record_count": 1
+    },
+    {
+      "id": "fr_script",
+      "language": "French",
+      "style": "handwriting-style synthetic",
+      "records": [
+        {
+          "record_id": "FR-002",
+          "name": "Jeanne Moreau",
+          "date": "3 août 1902",
+          "location": "Toulouse"
+        }
+      ],
+      "image": "fr_script.png",
+      "expected_record_count": 1
+    },
+    {
+      "id": "es_print",
+      "language": "Spanish",
+      "style": "printed",
+      "records": [
+        {
+          "record_id": "ES-001",
+          "name": "María García",
+          "date": "12 de mayo de 1888",
+          "location": "Sevilla"
+        }
+      ],
+      "image": "es_print.png",
+      "expected_record_count": 1
+    },
+    {
+      "id": "es_script",
+      "language": "Spanish",
+      "style": "handwriting-style synthetic",
+      "records": [
+        {
+          "record_id": "ES-002",
+          "name": "José Álvarez",
+          "date": "7 de enero de 1901",
+          "location": "Córdoba"
+        }
+      ],
+      "image": "es_script.png",
+      "expected_record_count": 1
+    },
+    {
+      "id": "it_print",
+      "language": "Italian",
+      "style": "printed",
+      "records": [
+        {
+          "record_id": "IT-001",
+          "name": "Giovanni Rossi",
+          "date": "21 settembre 1879",
+          "location": "Firenze"
+        }
+      ],
+      "image": "it_print.png",
+      "expected_record_count": 1
+    },
+    {
+      "id": "it_script",
+      "language": "Italian",
+      "style": "handwriting-style synthetic",
+      "records": [
+        {
+          "record_id": "IT-002",
+          "name": "Lucia Bianchi",
+          "date": "5 febbraio 1910",
+          "location": "Bologna"
+        }
+      ],
+      "image": "it_script.png",
+      "expected_record_count": 1
+    },
+    {
+      "id": "degraded_low_contrast",
+      "language": "French",
+      "style": "degraded, low contrast",
+      "records": [
+        {
+          "record_id": "FR-003",
+          "name": "André Petit",
+          "date": "9 novembre 1864",
+          "location": "Rouen"
+        }
+      ],
+      "image": "degraded_low_contrast.png",
+      "expected_record_count": 1
+    },
+    {
+      "id": "it_multiple_records",
+      "language": "Italian",
+      "style": "printed, two logical records",
+      "records": [
+        {
+          "record_id": "IT-003",
+          "name": "Anna Conti",
+          "date": "2 aprile 1894",
+          "location": "Parma"
+        },
+        {
+          "record_id": "IT-004",
+          "name": "Pietro Neri",
+          "date": "18 giugno 1896",
+          "location": "Modena"
+        }
+      ],
+      "image": "it_multiple_records.png",
+      "expected_record_count": 2
+    },
+    {
+      "id": "fr_multiple_records",
+      "language": "French",
+      "style": "printed, two logical records",
+      "records": [
+        {
+          "record_id": "FR-004",
+          "name": "Émile Bernard",
+          "date": "11 juin 1881",
+          "location": "Dijon"
+        },
+        {
+          "record_id": "FR-005",
+          "name": "Claire Dubois",
+          "date": "29 juillet 1883",
+          "location": "Nancy"
+        }
+      ],
+      "image": "fr_multiple_records.png",
+      "expected_record_count": 2
+    },
+    {
+      "id": "es_degraded_low_contrast",
+      "language": "Spanish",
+      "style": "degraded, low contrast",
+      "records": [
+        {
+          "record_id": "ES-003",
+          "name": "Inés Navarro",
+          "date": "8 de abril de 1899",
+          "location": "Granada"
+        }
+      ],
+      "image": "es_degraded_low_contrast.png",
+      "expected_record_count": 1
+    }
+  ]
+}

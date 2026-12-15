@@ -1,0 +1,22 @@
+{
+  "records": [
+    {
+      "name": "?lodie Martin",
+      "date": "14 mars 1890",
+      "registration_number": "FR-00421",
+      "location": "Lyon"
+    },
+    {
+      "name": "Luc?a Garc?a",
+      "date": "3 de mayo de 1912",
+      "registration_number": "ES-00817",
+      "location": "Sevilla"
+    },
+    {
+      "name": "Giulia Rossi",
+      "date": "21 ottobre 1887",
+      "registration_number": "IT-00106",
+      "location": "Firenze"
+    }
+  ]
+}
