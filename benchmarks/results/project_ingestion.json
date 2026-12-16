@@ -1,0 +1,18 @@
+[
+  {
+    "files": 100,
+    "bytes": 60886,
+    "seconds": 2.468,
+    "files_per_second": 40.51,
+    "recovered": 100,
+    "api_calls": 0
+  },
+  {
+    "files": 2000,
+    "bytes": 1217831,
+    "seconds": 44.038,
+    "files_per_second": 45.42,
+    "recovered": 2000,
+    "api_calls": 0
+  }
+]

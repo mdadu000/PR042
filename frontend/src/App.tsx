@@ -1,3 +1,4 @@
+import { Projects, type Profile } from './Projects'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import { sha256 } from '@noble/hashes/sha2.js'
 import {
@@ -11,10 +12,12 @@ import { filterRecords, formatBytes, formatDuration, recordFields, recordValue, 
 type Field = { name: string; type: string; required: boolean; description?: string; output_column?: string | null; [key: string]: unknown }
 type Spec = { adjacent_record_key?:string|null; allow_empty_records?:boolean; inspection_warnings?:string[]; fields: Field[]; rules: string[]; multiple_records_per_image: boolean; nested_and_repeating: boolean; missing_value?: unknown; language_policy?: string; [key: string]: unknown }
 type DocumentRow = { id: string; source_name: string; page: number | null; status: string; attempts: number; error?: string }
-type Batch = { batch_id: string; status: string; total: number; uploaded_bytes: number; counts: Record<string, number>; documents: DocumentRow[]; elapsed_seconds: number; eta_seconds: number | null; throughput_per_minute: number }
+type Batch = { updated_at?:string;project?:{models:string;project_id:string;version:number;budget:number;used:number;duplicates:number;series:string}; batch_id: string; status: string; total: number; uploaded_bytes: number; counts: Record<string, number>; documents: DocumentRow[]; elapsed_seconds: number; eta_seconds: number | null; throughput_per_minute: number }
 type Usage = { requests_with_usage: number; prompt_tokens: number; completion_tokens: number; total_tokens: number }
-type Settings = { api_key_configured: boolean; primary_provider: 'auto'|'nvidia'|'gemini'|'groq'; primary_model: string; fallback_model: string; max_concurrency: number; requests_per_minute: number; processing_mode: string; enable_fallback_model: boolean; provider_paused: boolean; max_batch_files: number; max_batch_mb: number; max_guideline_mb:number; max_template_mb:number; max_image_mb:number; max_pdf_mb:number; concurrent_uploads:number; min_free_disk_gb:number; usage: Usage; providers?:Array<{provider:string;enabled:boolean;credential_configured:boolean;verified:boolean;models?:Array<{id:string;capability:string;use:string;check_status:string}>}> }
-type GuidelineJob={job_id:string;status:string;stage:string;percent:number;detail:string;error?:string;failed_stage?:string;model?:string;section?:string;http_status?:number;attempts?:number;completed_sections?:number;quota_exhausted?:boolean;spec_id?:string;cached?:boolean;spec?:Spec;json_schema?:unknown;project_ids?:string[]}
+type Settings = { verified_models?:string[];cooldowns?:Record<string,number>; api_key_configured: boolean; primary_provider: 'auto'|'nvidia'|'gemini'|'groq'; primary_model: string; fallback_model: string; max_concurrency: number; requests_per_minute: number; processing_mode: string; enable_fallback_model: boolean; provider_paused: boolean; max_batch_files: number; max_batch_mb: number; max_guideline_mb:number; max_template_mb:number; max_image_mb:number; max_pdf_mb:number; concurrent_uploads:number; min_free_disk_gb:number; usage: Usage; providers?:Array<{provider:string;enabled:boolean;credential_configured:boolean;verified:boolean;models?:Array<{id:string;capability:string;use:string;check_status:string}>}> }
+type SavedGuideline = { spec_id:string; source_name:string; created_at:string; project?:string|null; field_count:number; review_required:boolean }
+type Interpretation = { spec_id:string; spec:Spec; revision?:string; review_required?:boolean }
+type GuidelineJob={job_id:string;revision?:string;review_required?:boolean;status:string;stage:string;percent:number;detail:string;error?:string;failed_stage?:string;model?:string;section?:string;http_status?:number;attempts?:number;completed_sections?:number;quota_exhausted?:boolean;spec_id?:string;cached?:boolean;spec?:Spec;json_schema?:unknown;project_ids?:string[]}
 type GuidelineCoverage={worksheets_discovered?:number;worksheets_interpreted?:number;unique_images_discovered?:number;images_analyzed?:number;image_placements?:number;images_reused?:number;images_excluded?:Array<{media:string;reason:string}>;unresolved_visuals?:string[];unresolved_project_sections?:string[];conflicts?:string[];complete?:boolean}
 type HistoryEntry = { id: string; status: string; total: number; created_at: string; complete: number; failed: number; unresolved: number; queued: number; processing: number }
 
@@ -57,6 +60,15 @@ export default function App() {
   const [settingsBusy, setSettingsBusy] = useState(false)
   const [connectionMessage, setConnectionMessage] = useState('')
   const [connected, setConnected] = useState(false)
+  const [library, setLibrary] = useState<SavedGuideline[]>([])
+  const [libraryError, setLibraryError] = useState('')
+  const [revision, setRevision] = useState('')
+  const [reviewRequired, setReviewRequired] = useState(false)
+  const [reviewed, setReviewed] = useState(false)
+  const [rulesDirty, setRulesDirty] = useState(false)
+  const [bindings, setBindings] = useState<(string|null)[]>([])
+  const [templateHash, setTemplateHash] = useState('')
+  const [omitOptional, setOmitOptional] = useState(false)
   const [guide, setGuide] = useState<File | null>(null)
   const guidelineJobId=useRef<string|null>(sessionStorage.getItem('historical-ai-guideline-job'))
   const [guidelineJob,setGuidelineJob]=useState<GuidelineJob|null>(()=>{
@@ -65,6 +77,18 @@ export default function App() {
   })
   const [projectChoice,setProjectChoice]=useState('')
   const guidelineXhr=useRef<XMLHttpRequest|null>(null)
+  const [project,setProject] = useState<Profile|null>(null)
+  const [budget,setBudget] = useState(10)
+  const [testModel,setTestModel]=useState('')
+  const [testConsent,setTestConsent]=useState(false)
+  const [typeHint,setTypeHint]=useState('')
+  const [series,setSeries] = useState('')
+  const [approvedModels,setApprovedModels] = useState<string[]>([])
+  const [free,setFree] = useState(false)
+  const [legacy,setLegacy] = useState(false)
+  const projectMode=!!settings?.verified_models&&!legacy
+  const models=approvedModels.length?approvedModels:(settings?.verified_models||[]).slice(0,1)
+  const candidates=(settings?.providers||[]).filter(p=>p.enabled&&p.credential_configured).flatMap(p=>p.models?.filter(m=>m.capability==='vision').map(m=>p.provider+':'+m.id)||[])
   const [externalConsent, setExternalConsent] = useState(false)
   const [schemaDraft, setSchemaDraft] = useState<string|null>(null)
   const [specId, setSpecId] = useState('')
@@ -73,8 +97,11 @@ export default function App() {
   const [templateInfo, setTemplateInfo] = useState<{sheets:Array<{name:string;headers:string[]}>}|null>(null)
   const [files, setFiles] = useState<File[]>([])
   const [batchId, setBatchId] = useState(localStorage.getItem('historical-ai-batch') || '')
+  const activeBatchId=useRef(batchId)
+  activeBatchId.current=batchId
   const [uploadBatchId, setUploadBatchId] = useState('')
   const [batch, setBatch] = useState<Batch | null>(null)
+  const resultState=useRef('')
   const [records, setRecords] = useState<RecordRow[]>([])
   const [history, setHistory] = useState<HistoryEntry[]>([])
   const [query, setQuery] = useState('')
@@ -90,6 +117,17 @@ export default function App() {
 
   useEffect(() => { folderInput.current?.setAttribute('webkitdirectory', ''); folderInput.current?.setAttribute('directory', '') }, [])
 
+  const refreshLibrary = useCallback(async () => {
+    try {
+      const data=await request<{guidelines:SavedGuideline[]}>('/guidelines')
+      setLibrary(data.guidelines || [])
+      setLibraryError('')
+    } catch {
+      setLibraryError('Could not load saved guidelines. Check the local API and refresh the list.')
+    }
+  }, [])
+  useEffect(()=>{ void refreshLibrary() },[refreshLibrary])
+
   const refreshSettings = useCallback(async () => {
     try { setSettings(await request<Settings>('/settings')); setConnected(true) }
     catch { setConnected(false) }
@@ -99,9 +137,12 @@ export default function App() {
     if (!batchId) return
     try {
       const next = await request<Batch>(`/batches/${batchId}`)
+      if(activeBatchId.current!==batchId)return
       setBatch(next)
+      const stamp=JSON.stringify([batchId,next.updated_at,next.counts,next.project?.duplicates,next.project?.used])
+      if(resultState.current===stamp)return
       const data = await request<{rows:RecordRow[];verified:boolean}>(`/batches/${batchId}/results`)
-      setRecords(data.rows)
+      if(activeBatchId.current===batchId){setRecords(data.rows);resultState.current=stamp}
     } catch { /* retain last known batch state during temporary disconnects */ }
   }, [batchId])
 
@@ -155,18 +196,45 @@ export default function App() {
   const tooLargeTemplate=!!template&&!!settings&&template.size>settings.max_template_mb*1024*1024
   const tooLargeInputs=!!settings&&files.some(file=>file.size>(file.name.toLowerCase().endsWith('.pdf')?settings.max_pdf_mb:settings.max_image_mb)*1024*1024)
   const guidelineCoverage=spec?.coverage as GuidelineCoverage|undefined
-  const mappedColumns = spec?.fields.map(field=>field.output_column).filter(Boolean) || []
-  const mappingProblem = !!template && (!templateInfo || !mappedColumns.length || mappedColumns.some(column=>!previewHeaders.some(h=>h.value===column)) || new Set(mappedColumns).size!==mappedColumns.length)
-  const startReason = schemaDraft!==null ? 'Save or discard the advanced schema edits first.'
+  const selectedGuide = library.find(item=>item.spec_id===specId)
+  const mappedColumns = bindings.filter((column):column is string=>!!column)
+  const missingRequired = spec?.fields.filter((field,i)=>field.required&&!bindings[i]) || []
+  const missingOptional = spec?.fields.filter((field,i)=>!field.required&&!bindings[i]) || []
+  const mappingProblem = !template ? ''
+    : !templateInfo ? 'Inspect the Excel template using Suggest mappings.'
+    : missingRequired.length ? 'Map required fields including '+missingRequired.slice(0,3).map(field=>field.name).join(', ')+'.'
+    : !mappedColumns.length ? 'Map at least one field to a template column.'
+    : mappedColumns.some(column=>previewHeaders.filter(h=>h.value===column).length!==1)
+      || new Set(mappedColumns).size!==mappedColumns.length ? 'Use a distinct, unambiguous column for every mapped field.'
+    : missingOptional.length&&!omitOptional ? 'Map the remaining optional fields or confirm leaving them out.'
+    : ''
+  const startReason = projectMode ? (
+    !project ? 'Choose an approved project first.'
+    : !connected ? 'Connect the local API.'
+    : settings?.provider_paused ? 'Resume the provider queue first.'
+    : !models.length ? 'No validated vision model available.'
+    : project.guide.conditional_fields.length && !series.trim() ? 'Enter the batch series to apply conditional rules.'
+    : !files.length ? 'Select images or a folder.'
+    : overSize||overCount||tooLargeInputs ? 'Reduce the selection to the displayed limits.'
+    : !budget||budget<1||budget>10000 ? 'Enter a request limit from 1 to 10000.'
+    : !externalConsent||!free ? 'Confirm cloud permission and free usage.'
+    : ''
+  ) : schemaDraft!==null ? 'Save or discard the advanced schema edits first.'
+    : rulesDirty ? 'Save the changed guideline rules before starting.'
+    : reviewRequired&&!reviewed ? 'Review the guideline warnings before starting.'
     : !connected ? 'Connect the local API first.'
     : !settings?.api_key_configured || settings.primary_model==='auto' ? 'Configure an available vision provider in settings.'
     : settings.provider_paused ? 'Resume the provider queue first.'
     : !externalConsent ? 'Confirm authorization for cloud processing.'
-    : !specId || !spec?.fields?.length ? 'Interpret a guideline first.'
+    : !specId || !spec?.fields?.length ? 'Select a saved guideline or interpret a new one.'
     : overCount||overSize||tooLargeGuide||tooLargeInputs||tooLargeTemplate ? 'Reduce the selection to the displayed limits.'
-    : mappingProblem ? 'Suggest mappings and select distinct output columns before starting.'
+    : mappingProblem ? mappingProblem
     : !files.length ? 'Select at least one supported document.'
     : ''
+  const canResumeUpload=!!batchId&&(projectMode
+    ? !!project&&batch?.batch_id===batchId&&batch?.project?.project_id===project.project_id&&batch.project.version===project.version
+      && batch.project.series===series.trim()&&JSON.stringify(JSON.parse(batch.project.models))===JSON.stringify(models)
+    : uploadBatchId===batchId)
   const guidelinePaused=guidelineJob?.status==='paused'
   const guidelineRunning=!!guidelineJob&&['queued','processing','uploading'].includes(guidelineJob.status)
 
@@ -179,17 +247,65 @@ export default function App() {
     return ()=>window.clearInterval(timer)
   },[guidelineRunning,guidelineJob?.stage,guidelineJob?.detail])
 
+  function prepareNextBatch(){
+    setFiles([])
+    setTemplate(null)
+    resetMappings()
+    setExternalConsent(false)
+    setReviewed(false)
+    setGuidelineJob(null)
+    setError('')
+    setMessage('Guideline retained. Select a new workbook and images. Your previous results are in Batch history.')
+    setBatchId('')
+    localStorage.removeItem('historical-ai-batch')
+    setBatch(null)
+    setRecords([])
+    setQuery('')
+  }
+
+  function resetMappings(){
+    setTemplateInfo(null)
+    setBindings([])
+    setTemplateHash('')
+    setOmitOptional(false)
+    setUploadBatchId('')
+  }
+
+  function acceptInterpretation(data:Interpretation){
+    setSpecId(data.spec_id)
+    setSpec(data.spec)
+    setRevision(data.revision||'')
+    setReviewRequired(data.review_required??((data.spec.coverage as GuidelineCoverage|undefined)?.complete===false))
+    setReviewed(false)
+    setRulesDirty(false)
+    setSchemaDraft(null)
+    resetMappings()
+  }
+
+  async function loadGuideline(id:string){
+    selectGuideline(null)
+    if(!id)return
+    const data=await request<Interpretation>('/guidelines/'+encodeURIComponent(id))
+    if(data.spec_id!==id||!data.spec?.fields?.length||!data.revision)throw new Error('This saved guideline is incomplete. Refresh the list.')
+    acceptInterpretation(data)
+    setMessage('Saved rules loaded locally. Choose your Excel template and documents.')
+  }
+
   function selectGuideline(file: File | null) {
     sessionStorage.removeItem('historical-ai-guideline-job')
     guidelineJobId.current=null
     setGuidelineJob(null)
     setGuide(file)
-    setUploadBatchId('')
+    setRulesDirty(false)
+    setReviewRequired(false)
+    setReviewed(false)
+    setRevision('')
+    resetMappings()
     setSchemaDraft(null)
     setSpec(null)
     setExternalConsent(false)
     setSpecId('')
-    setTemplateInfo(null)
+    setMessage('')
     setError(file&&settings&&file.size>settings.max_guideline_mb*1024*1024?`Guideline exceeds ${settings.max_guideline_mb} MB.`:'')
   }
 
@@ -242,7 +358,16 @@ export default function App() {
       if(job.status==='paused')return
       if(job.status==='cancelled'){sessionStorage.removeItem('historical-ai-guideline-job');guidelineJobId.current=null;throw new Error('Guideline interpretation was cancelled.')}
       if(job.status==='awaiting_selection'){setProjectChoice('');return}
-      if((job.status==='ready'||job.status==='ready_with_warnings')&&job.spec&&job.spec_id){sessionStorage.removeItem('historical-ai-guideline-job');guidelineJobId.current=null;setSpecId(job.spec_id);setSchemaDraft(null);setSpec(job.spec);setTemplateInfo(null);setMessage(job.status==='ready_with_warnings'?'Guideline interpreted with unresolved coverage or conflicting instructions; inspect the coverage details.':job.cached?'Loaded the cached guideline interpretation.':'Guideline interpreted. Review detected fields and any ambiguities inline.');return}
+      if((job.status==='ready'||job.status==='ready_with_warnings')&&job.spec&&job.spec_id){
+        sessionStorage.removeItem('historical-ai-guideline-job')
+        guidelineJobId.current=null
+        acceptInterpretation({...job,spec:job.spec,spec_id:job.spec_id})
+        setGuide(null)
+        await refreshLibrary()
+        setMessage(job.status==='ready_with_warnings'?'Saved locally. Review coverage warnings and conflicting instructions.':
+          job.cached?'Loaded the cached guideline interpretation.':'Guideline saved. Reuse it from Saved guidelines for future batches.')
+        return
+      }
       await new Promise(resolve=>window.setTimeout(resolve,900))
     }
   }
@@ -271,11 +396,13 @@ export default function App() {
   }
 
   async function inspectTemplate() {
-    if (!template || !specId) throw new Error('Interpret the guideline before inspecting a template.')
+    if (!template || !specId || !spec) throw new Error('Interpret the guideline before inspecting a template.')
     const form = new FormData(); form.append('spec_id', specId); form.append('file', template)
-    const data = await request<{template:{sheets:Array<{name:string;headers:string[]}>};suggested_mappings:Array<{field:string;column:string|null}>}>('/templates/inspect', { method:'POST', body:form })
+    resetMappings()
+    const data = await request<{template:{sheets:Array<{name:string;headers:string[]}>};template_sha256:string;suggested_mappings:Array<{field:string;column:string|null}>}>('/templates/inspect', { method:'POST', body:form })
     setTemplateInfo(data.template)
-    setSpec(old => old ? ({ ...old, fields: old.fields.map(field => ({ ...field, skip_output:!data.suggested_mappings.find(item => item.field === field.name)?.column, output_column: data.suggested_mappings.find(item => item.field === field.name)?.column || null })) }) : old)
+    setTemplateHash(data.template_sha256)
+    setBindings(spec.fields.map(field=>data.suggested_mappings.find(item=>item.field===field.name)?.column||null))
     setMessage('Template inspected. Review the column mappings before starting extraction.')
   }
 
@@ -286,9 +413,11 @@ export default function App() {
       try { payload=JSON.parse(schemaDraft) }
       catch { throw new Error('The JSON is incomplete. Correct it or discard the edits.') }
     }
-    const data = await request<{spec:Spec}>(`/guidelines/${specId}`, { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) })
-    setSpec(data.spec)
-    setSchemaDraft(null)
+    const headers:Record<string,string>={'Content-Type':'application/json'}
+    if(revision) headers['If-Match']=revision
+    const data=await request<Interpretation>('/guidelines/'+encodeURIComponent(specId), {method:'PUT',headers,body:JSON.stringify(payload)})
+    acceptInterpretation(data)
+    await refreshLibrary()
   }
 
   async function checksum(file: File) {
@@ -304,13 +433,29 @@ export default function App() {
     if (startReason) throw new Error(startReason)
     if (!settings?.api_key_configured) throw new Error('Configure and enable a provider in the backend environment before processing.')
     if (!externalConsent) throw new Error('Confirm permitted public or synthetic data before cloud processing.')
-    if (!specId || !spec) throw new Error('Interpret the client guideline before starting extraction.')
+    if (!projectMode && (!specId || !spec)) throw new Error('Interpret the client guideline before starting extraction.')
     if (!files.length) throw new Error('Add images, TIFF files, or PDFs to the batch first.')
-    if (overCount || overSize || tooLargeInputs || tooLargeTemplate || tooLargeGuide) throw new Error('This selection exceeds one of the displayed file, image, template or aggregate limits.')
-    if(!resume)await persistSpec()
+    if (overCount || overSize || tooLargeInputs || (!projectMode && (tooLargeTemplate || tooLargeGuide))) throw new Error('This selection exceeds one of the displayed file, image, template or aggregate limits.')
+
     let currentId = batchId
-    if (!resume || !currentId) {
-      const form = new FormData(); form.append('spec_id', specId); form.append('external_processing_authorized','true'); if (template) form.append('template', template)
+    if (projectMode && project && !resume) {
+      const created=await request<{batch_id:string}>('/projects/'+project.project_id+'/start',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+          version:project.version,models,series,document_type:typeHint,budget,external_authorized:externalConsent,free_usage_confirmed:free,
+        }),
+      })
+      currentId=created.batch_id;setBatchId(currentId);setUploadBatchId(currentId)
+    } else if (!resume || !currentId) {
+      const form = new FormData()
+      form.append('spec_id',specId)
+      form.append('guideline_revision',revision)
+      form.append('reviewed_warnings',String(reviewed))
+      form.append('external_processing_authorized','true')
+      if(template){
+        form.append('template',template)
+        form.append('template_sha256',templateHash)
+        form.append('mappings',JSON.stringify(spec!.fields.map((field,i)=>({field:field.name,column:bindings[i]||null}))))
+      }
       const created = await request<{batch_id:string}>('/batches/init', { method:'POST', body:form })
       currentId = created.batch_id; setBatchId(currentId); setUploadBatchId(currentId)
     } else {
@@ -320,24 +465,25 @@ export default function App() {
     const known = new Set(uploaded.checksums)
     let skipped=0,queued=0,cursor=0,finished=0
     const uploadWorker=async()=>{for(;;){const index=cursor++;if(index>=files.length)return;const file=files[index]
-      const hash=await checksum(file);if(known.has(hash)){skipped++;finished++;continue}
+      const hash=await checksum(file);if(known.has(hash)&&(!projectMode||resume)){skipped++;finished++;continue}
       setUploading({index:finished+1,total:files.length,name:prettyName(file)})
-      const form=new FormData();form.append('file',file,prettyName(file))
+      const form=new FormData();form.append('file',file,prettyName(file));form.append('sha256',hash)
       const result=await request<{status:string}>(`/batches/${currentId}/uploads`,{method:'POST',body:form})
       if(result.status==='duplicate_skipped')skipped++;else queued++;known.add(hash);finished++
     }}
     try {
-      const results=await Promise.allSettled(Array.from({length:spec.adjacent_record_key?1:Math.min(settings.concurrent_uploads||3,files.length)},uploadWorker))
+      const results=await Promise.allSettled(Array.from({length:!projectMode&&spec?.adjacent_record_key?1:Math.min(settings.concurrent_uploads||3,files.length)},uploadWorker))
       const failed=results.find(item=>item.status==='rejected')
       if(failed?.status==='rejected')throw new Error(failed.reason.message+' Uploaded files were saved. Use Resume upload to continue.')
     } finally { setUploading(null) }
     setMessage(`${queued} new files queued${skipped ? ` · ${skipped} already uploaded` : ''}.`)
-    await refreshBatch()
+    if(projectMode){setFiles([]);setExternalConsent(false);setFree(false)}
+    if(currentId===batchId)await refreshBatch()
   }
 
   async function downloadWorkbook(kind: 'complete'|'partial') {
     if (!batchId) return
-    const response = await fetch(`${API}/batches/${batchId}/workbook?include_issues=true&partial=${kind==='partial'}`)
+    const response = await fetch(`${API}/batches/${batchId}/workbook?include_issues=false&partial=${kind==='partial'}`)
     if (!response.ok) throw new Error((await response.json().catch(()=>({}))).detail || 'The workbook could not be created yet.')
     const url = URL.createObjectURL(await response.blob())
     const anchor = document.createElement('a'); anchor.href=url
@@ -353,11 +499,11 @@ export default function App() {
     anchor.href=url;anchor.download='historical-document-issues.csv';anchor.click();URL.revokeObjectURL(url)
   }
 
-  async function batchAction(action: 'cancel'|'retry'|'resume') {
+  async function batchAction(action: 'pause'|'cancel'|'retry'|'resume') {
     if (!batchId) return
-    await request('/batches/'+encodeURIComponent(batchId)+'/'+action,{method:'POST'})
+    await request('/batches/'+encodeURIComponent(batchId)+'/'+action+(action==='resume'&&batch?.status==='paused'&&batch.project&&budget>batch.project.budget&&free?'?free_usage_confirmed=true&budget='+budget:''),{method:'POST'})
     await refreshBatch()
-    setMessage({cancel:'Queued processing has been cancelled.',retry:'Unsuccessful documents have been queued for retry.',resume:'Cancelled pages have been queued again.'}[action])
+    setMessage({pause:'Batch paused. In-flight work will finish.',cancel:'Queued processing has been cancelled.',retry:'Unsuccessful documents have been queued for retry.',resume:'Cancelled pages have been queued again.'}[action])
   }
 
   async function loadHistory() {
@@ -385,6 +531,7 @@ export default function App() {
   }
 
   async function testConnection() {
+    if(settings?.verified_models&&!window.confirm('Send a live test request to the selected account? Continue only if free usage is available.'))return
     setSettingsBusy(true);setConnectionMessage('Testing the selected provider...')
     const selected=settingsDraft?.primary_model
     const endpoint=selected&&selected!=='auto'?'/provider/test?model='+encodeURIComponent(selected):'/provider/test'
@@ -407,6 +554,24 @@ export default function App() {
       || (name==='gemini'?'gemini-3.5-flash-lite':name==='groq'?'qwen/qwen3.8-27b':'qwen/qwen4-35b-a3b')
     setDraft('primary_model',`${name}:${model}`)
   }
+  function fieldRow(field:Field,index:number){
+    return <div className="field-row" key={field.name}>
+      <span className="field-name" title={field.description}>{field.name}</span>
+      <span className="field-type">{field.type}</span>
+      <span className="required-mark">{field.required?'Required':'Optional'}</span>
+      {templateInfo&&<select disabled={schemaDraft!==null||loading} aria-label={'Output column for '+field.name}
+        value={bindings[index]||''} onChange={e=>{
+          const column=e.target.value||null
+          setBindings(current=>current.map((old,i)=>i===index?column:old))
+          setOmitOptional(false)
+          setUploadBatchId('')
+        }}>
+        <option value="">Unmapped</option>
+        {previewHeaders.map((item,i)=><option key={i} value={item.value}>{item.label}</option>)}
+      </select>}
+    </div>
+  }
+
   const visibleDocs = batch?.documents || []
   const pageIssues = visibleDocs.filter(doc=>doc.error)
   const hasIssues = !!batch && (batch.counts.failed + batch.counts.unresolved + batch.counts.cancelled > 0 || records.some(row=>row._unresolved_reason))
@@ -434,15 +599,37 @@ export default function App() {
 
         <div className="dashboard-grid">
           <div className="workflow-stack">
-            <section className="panel workflow-panel">
-              <div className="panel-heading"><div className="step-badge">01</div><div><h2>Client instructions</h2><p>Upload one set of extraction rules for this batch.</p></div><span className="optional-tag">STEP 1</span></div>
-              <div className="file-row">
+            {projectMode&&<Projects model={models[0]} locked={loading} onChange={p=>{setProject(p);setExternalConsent(false);setFree(false);setSeries('');setTypeHint('');setUploadBatchId('')}}/>}
+            {!!settings?.verified_models&&<button className="text-button" disabled={loading} onClick={()=>{setLegacy(!legacy);setExternalConsent(false);setFree(false)}}>{legacy?'Back to projects':'Advanced guideline tools'}</button>}
+            {!projectMode&&<section className="panel workflow-panel">
+              <div className="panel-heading"><div className="step-badge">01</div><div><h2>Client instructions</h2><p>Reuse saved rules or interpret a new guideline once.</p></div><span className="optional-tag">STEP 1</span></div>
+              <div className="saved-picker">
+                <label className="setting-label">Saved guidelines
+                  <select value={specId} disabled={loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'||schemaDraft!==null||rulesDirty}
+                    onChange={e=>{const id=e.target.value;void runTask(()=>loadGuideline(id))}}>
+                    <option value="">Upload a new guideline</option>
+                    {specId&&!selectedGuide&&<option value={specId}>Current interpretation</option>}
+                    {library.map(item=><option key={item.spec_id} value={item.spec_id}>
+                      {[item.source_name,item.project,item.field_count+' fields',item.created_at+' UTC',item.review_required?'Review needed':''].filter(Boolean).join(' · ')}
+                    </option>)}
+                  </select>
+                </label>
+                <button className="button button-outline" aria-label="Refresh saved guidelines" disabled={loading} onClick={()=>void refreshLibrary()}><RefreshCw size={15}/></button>
+              </div>
+              {libraryError&&<div className="validation-note">{libraryError}</div>}
+              {spec?<div className="file-row">
+                <div className="file-type-icon"><BookOpenText size={20}/></div>
+                <div className="file-copy"><b>{selectedGuide?.source_name||'Saved guideline'}</b>
+                  <span>{[spec.selected_project_specification,spec.fields.length+' fields', 'Saved on this device'].filter(Boolean).join(' · ')}</span>
+                </div>
+                <button className="button button-quiet" disabled={loading||schemaDraft!==null||rulesDirty} onClick={()=>selectGuideline(null)}>New guideline</button>
+              </div>:<div className="file-row">
                 <div className="file-type-icon"><FileText size={20}/></div>
                 <div className="file-copy"><b>{guide ? guide.name : 'Extraction guideline'}</b><span>{guide ? `${formatBytes(guide.size)} · ${guidelineJob?'Selected':'Ready to interpret'}` : guidelinePaused?'Saved on this device':`PDF, DOCX, TXT, JSON or XLSX · up to ${settings?.max_guideline_mb||500} MB`}</span></div>
                 <label className="button button-quiet" htmlFor="guideline-file">{guide?'Replace':'Choose file'}</label>
-                <input id="guideline-file" className="sr-only" type="file" accept=".pdf,.docx,.txt,.md,.json,.xlsx" onChange={e=>{if(e.target.files?.[0])selectGuideline(e.target.files[0]);e.target.value=''}}/>
-                {guide&&<button className="icon-button subtle" onClick={()=>selectGuideline(null)} aria-label="Remove guideline"><X size={16}/></button>}
-              </div>
+                <input disabled={loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'} id="guideline-file" className="sr-only" type="file" accept=".pdf,.docx,.txt,.md,.json,.xlsx" onChange={e=>{if(e.target.files?.[0])selectGuideline(e.target.files[0]);e.target.value=''}}/>
+                {guide&&<button disabled={loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'} className="icon-button subtle" onClick={()=>selectGuideline(null)} aria-label="Remove guideline"><X size={16}/></button>}
+              </div>}
               {tooLargeGuide&&<div className="validation-note"><AlertCircle size={15}/>Guideline exceeds {settings?.max_guideline_mb} MB.</div>}
               {guidelineJob&&<div className="guideline-progress" aria-live="polite">
                 <div className="progress-caption"><b>{{queued:'Queued',processing:'Running',paused:'Paused',ready:'Completed',ready_with_warnings:'Completed with warnings',failed:'Failed',cancelled:'Cancelled',awaiting_selection:'Awaiting selection'}[guidelineJob.status] || 'Uploading'} · {guidelineJob.status==='failed'?guidelineJob.error:guidelineJob.detail}</b><span>{guidelineJob.percent}%</span></div>
@@ -456,46 +643,62 @@ export default function App() {
                 {guidelinePaused&&<div className="validation-note" role="alert"><AlertCircle size={15}/>{guidelineJob.error} {guidelineJob.quota_exhausted?'Resume when quota is available.':'Resume to retry. Changing models starts a separate interpretation.'}</div>}
               </div>}
               {guidelineJob?.status==='awaiting_selection'&&<div className="inline-actions"><label className="setting-label">Applicable project specification<select aria-label="Applicable project specification" value={projectChoice} onChange={e=>setProjectChoice(e.target.value)}><option value="">Choose a specification</option>{guidelineJob.project_ids?.map(id=><option key={id} value={id}>{id}</option>)}</select></label><button className="button button-primary" disabled={!projectChoice||loading||!externalConsent} onClick={()=>void runTask(chooseGuidelineProject)}>Use selected specification</button></div>}
-              <div className="inline-actions">
+              {!spec&&<div className="inline-actions">
                 {guidelinePaused
                   ? <button className="button button-outline" disabled={loading} onClick={()=>void runTask(resumeGuideline)}><RefreshCw size={15}/> Resume from saved sections</button>
                   : <button className="button button-outline" onClick={()=>void runTask(interpretGuidelines)} disabled={schemaDraft!==null||!externalConsent||loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'||!guide||tooLargeGuide}><Sparkles size={15}/>{guidelineRunning?'Interpreting…':'Interpret guidelines'}</button>}
                 <span className="micro-copy"><LockKeyhole size={13}/> {!guide&&!guidelineJob?'Select a guideline to begin.':!externalConsent?'Confirm cloud authorization below.':'Completed sections are saved locally'}</span>
-              </div>
-              <label className="fallback-toggle consent-toggle"><input type="checkbox" checked={externalConsent} onChange={e=>setExternalConsent(e.target.checked)}/><span><b>Authorize cloud processing for this batch</b><small>I confirm this contains no confidential or sensitive personal data, and is public or synthetic. I checked the enabled provider's data terms.</small></span></label>
+              </div>}
+              <label className="fallback-toggle consent-toggle"><input type="checkbox" checked={externalConsent} onChange={e=>setExternalConsent(e.target.checked)}/><span><b>Authorize cloud processing for this batch and confirm sufficient free usage</b><small>I confirm this contains no confidential or sensitive personal data, and is public or synthetic. I checked the enabled provider's data terms.</small></span></label>
               {spec&&<div className="schema-preview">
                 {spec.inspection_warnings?.map((warning,index)=><p key={index} className="validation-note">{warning}</p>)}
                 {!!(spec.ambiguities as string[] | undefined)?.length&&<div className="validation-note"><AlertCircle size={15}/><span>Conflicting guideline instructions: {(spec.ambiguities as string[]).join(' ')}</span></div>}
                 {guidelineCoverage&&<details className="more-fields"><summary>Guideline coverage: {guidelineCoverage.complete?'complete':'review required'}</summary><div className="detail-grid"><div><span>Worksheets read</span><b>{guidelineCoverage.worksheets_interpreted??0}/{guidelineCoverage.worksheets_discovered??0}</b></div><div><span>Unique images analyzed</span><b>{guidelineCoverage.images_analyzed??0}/{guidelineCoverage.unique_images_discovered??0}</b></div><div><span>Visual placements</span><b>{guidelineCoverage.image_placements??0}</b></div><div><span>Repeated placements reused</span><b>{guidelineCoverage.images_reused??0}</b></div></div>{guidelineCoverage.images_excluded?.map((item,index)=><p key={`${item.media}-${index}`}>Excluded {item.media}: {item.reason}</p>)}{guidelineCoverage.unresolved_visuals?.map((item,index)=><p key={`visual-${index}`}>Unresolved visual: {item}</p>)}{guidelineCoverage.unresolved_project_sections?.map((item,index)=><p key={`project-${index}`}>Project ambiguity: {item}</p>)}</details>}
                 <div className="schema-title"><div><BadgeCheck size={16}/><b>{spec.fields.length} fields detected</b><span> · inline schema preview</span></div><details><summary>Rules</summary><p>{spec.rules?.join(' · ') || spec.language_policy}</p></details></div>
-                <div className="field-list">{spec.fields.slice(0,7).map((field,index)=><div className="field-row" key={`${field.name}-${index}`}><span className="field-name">{field.name}</span><span className="field-type">{field.type}</span><span className="required-mark">{field.required?'Required':'Optional'}</span>{templateInfo&&<select disabled={schemaDraft!==null} aria-label={`Output column for ${field.name}`} value={field.output_column||''} onChange={e=>setSpec({...spec,fields:spec.fields.map((old,i)=>i===index?{...old,skip_output:!e.target.value,output_column:e.target.value||null}:old)})}><option value="">Unmapped</option>{previewHeaders.map(item=><option key={item.value} value={item.value}>{item.label}</option>)}</select>}</div>)}</div>
-                {spec.fields.length>7&&<details className="more-fields"><summary>Show {spec.fields.length-7} more fields</summary>{spec.fields.slice(7).map((field,index)=><div className="field-row" key={`${field.name}-more-${index}`}><span className="field-name">{field.name}</span><span className="field-type">{field.type}</span><span className="required-mark">{field.required?'Required':'Optional'}</span>{templateInfo&&<select disabled={schemaDraft!==null} aria-label={`Output column for ${field.name}`} value={field.output_column||''} onChange={e=>setSpec({...spec,fields:spec.fields.map((old,i)=>i===index+7?{...old,skip_output:!e.target.value,output_column:e.target.value||null}:old)})}><option value="">Unmapped</option>{previewHeaders.map(item=><option key={item.value} value={item.value}>{item.label}</option>)}</select>}</div>)}</details>}
+                <div className="field-list">{spec.fields.slice(0,7).map(fieldRow)}</div>
+                {spec.fields.length>7&&<details className="more-fields"><summary>Show {spec.fields.length-7} more fields</summary>
+                  {spec.fields.slice(7).map((field,index)=>fieldRow(field,index+7))}
+                </details>}
+                {reviewRequired&&<label className="fallback-toggle"><input type="checkbox" checked={reviewed} onChange={e=>setReviewed(e.target.checked)}/>
+                  <span><b>I reviewed the coverage warnings and confirmed the applicable rules.</b><small>Correct any conflicting instructions before extraction.</small></span></label>}
+                {templateInfo&&<div className="mapping-summary">
+                  <b>{mappedColumns.length} of {spec.fields.length} fields mapped</b>
+                  {missingOptional.length>0&&<label className="fallback-toggle"><input type="checkbox" checked={omitOptional} onChange={e=>setOmitOptional(e.target.checked)}/>
+                    <span><b>Omit {missingOptional.length} unmapped optional fields from this Excel file</b><small>{missingOptional.map(f=>f.name).join(', ')}</small></span></label>}
+                  {mappingProblem&&<div className="validation-note">{mappingProblem}</div>}
+                </div>}
                 <details className="advanced-schema">
                   <summary>Advanced schema</summary>
                   <label className="setting-label">Join consecutive pages by a unique record identifier
-                    <select disabled={schemaDraft!==null} value={spec.adjacent_record_key||''} onChange={e=>setSpec({...spec,adjacent_record_key:e.target.value||null})}>
+                    <select disabled={schemaDraft!==null} value={spec.adjacent_record_key||''} onChange={e=>{setRulesDirty(true);setSpec({...spec,adjacent_record_key:e.target.value||null})}}>
                       <option value="">Keep records separate</option>
                       {spec.fields.map(field=><option key={field.name} value={field.name}>{field.name}</option>)}
                     </select>
                   </label>
-                  <label className="fallback-toggle"><input type="checkbox" disabled={schemaDraft!==null} checked={!!spec.allow_empty_records} onChange={e=>setSpec({...spec,allow_empty_records:e.target.checked})}/>
+                  <label className="fallback-toggle"><input type="checkbox" disabled={schemaDraft!==null} checked={!!spec.allow_empty_records} onChange={e=>{setRulesDirty(true);setSpec({...spec,allow_empty_records:e.target.checked})}}/>
                     Treat an empty records list as a non-keyable page</label>
                   <p>Enable these options only when required by the guideline. Add exact local replacements under dictionaries, grouped by field name.</p>
                   <textarea aria-label="Extraction specification JSON" value={schemaDraft??JSON.stringify(spec,null,2)} onChange={e=>setSchemaDraft(e.target.value)}/>
                   {schemaDraft!==null&&<button className="text-button" onClick={()=>setSchemaDraft(null)}>Discard edits</button>}
                 </details>
-                <button className="text-button" onClick={()=>void runTask(async()=>{await persistSpec();setMessage('Approved schema and mappings saved.')})}><Check size={14}/> Save schema corrections</button>
+                {(rulesDirty||schemaDraft!==null)&&<div className="inline-actions">
+                  <button disabled={loading} className="text-button" onClick={()=>void runTask(async()=>{await persistSpec();setMessage('Guideline corrections saved for future batches. Recheck template mappings.')})}><Check size={14}/> Save schema corrections</button>
+                  {rulesDirty&&<button className="text-button" disabled={loading} onClick={()=>void runTask(()=>loadGuideline(specId))}>Revert to saved rules</button>}
+                </div>}
               </div>}
-            </section>
+            </section>}
 
             <section className="panel workflow-panel">
+              {projectMode?<div className="panel-heading"><div className="step-badge">02</div><div><h2>Document images</h2><p>Results follow natural filename and page order.</p></div></div>:<>
               <div className="panel-heading"><div className="step-badge">02</div><div><h2>Workbook and documents</h2><p>Add a client template and select scans to process.</p></div><span className="optional-tag">STEP 2</span></div>
+              {spec&&batchId&&uploadBatchId===batchId&&batch&&batch.batch_id===batchId&&['complete','partial','cancelled'].includes(batch.status)&&<button type="button" className="text-button next-batch" disabled={loading} onClick={prepareNextBatch}>New batch with this guideline</button>}
               <div className="template-row">
                 <div className="template-icon"><FileSpreadsheet size={19}/></div><div className="file-copy"><b>{template?.name||'Excel template'}</b><span>{templateInfo?`${templateInfo.sheets.length} worksheet(s) inspected`:template?'Ready to inspect':`Optional · XLSX up to ${settings?.max_template_mb||100} MB`}</span></div>
-                <label className="button button-quiet" htmlFor="template-file">{template?'Replace':'Add template'}</label><input id="template-file" className="sr-only" type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]||null;setTemplate(f);setUploadBatchId('');setTemplateInfo(null);if(f&&settings&&f.size>settings.max_template_mb*1024*1024)setError(`Excel template exceeds ${settings.max_template_mb} MB.`)}}/>
-              {template&&<button aria-label="Remove template" className="icon-button subtle" onClick={()=>{setTemplate(null);setUploadBatchId('');setTemplateInfo(null);setSpec(old=>old?{...old,fields:old.fields.map(f=>({...f,skip_output:false,output_column:null}))}:old)}}><X size={16}/></button>}
-              {tooLargeTemplate&&<div className="validation-note">Template exceeds {settings?.max_template_mb} MB.</div>}{template&&<button className="button button-outline small" onClick={()=>void runTask(inspectTemplate)} disabled={loading||!specId||tooLargeTemplate||schemaDraft!==null}>Suggest mappings</button>}
+                <label className="button button-quiet" htmlFor="template-file">{template?'Replace':'Add template'}</label><input id="template-file" disabled={loading} className="sr-only" type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]||null;setTemplate(f);resetMappings();e.target.value='';if(f&&settings&&f.size>settings.max_template_mb*1024*1024)setError(`Excel template exceeds ${settings.max_template_mb} MB.`)}}/>
+              {template&&<button aria-label="Remove template" disabled={loading} className="icon-button subtle" onClick={()=>{setTemplate(null);resetMappings()}}><X size={16}/></button>}
+              {tooLargeTemplate&&<div className="validation-note">Template exceeds {settings?.max_template_mb} MB.</div>}{template&&<button className="button button-outline small" onClick={()=>void runTask(inspectTemplate)} disabled={loading||!specId||tooLargeTemplate||schemaDraft!==null||rulesDirty}>Suggest mappings</button>}
               </div>
+              </>}
               <div className={`drop-zone ${dragging?'drop-zone-active':''}`} onDragOver={event=>{event.preventDefault();setDragging(true)}} onDragLeave={()=>setDragging(false)} onDrop={onDrop}>
                 <div className="upload-icon"><Upload size={21}/></div><div><b>Drop document scans here</b><span>JPG/PNG/WEBP/TIFF up to {settings?.max_image_mb||100} MB; PDF up to {settings?.max_pdf_mb||250} MB · {settings?.max_batch_files||2000} files / {settings?.max_batch_mb||20480} MB total</span></div>
                 <div className="drop-buttons"><button className="button button-outline" onClick={()=>fileInput.current?.click()}><FileImage size={15}/> Browse files</button><button className="button button-quiet" onClick={()=>folderInput.current?.click()}><FolderOpen size={16}/> Choose folder</button></div>
@@ -505,19 +708,38 @@ export default function App() {
               {files.length>0&&<div className="selection-summary"><div className="selection-main"><div className="selection-icon"><ImageIcon size={17}/></div><div><b>{files.length} file{files.length===1?'':'s'} selected</b><span>{formatBytes(totalBytes)} total · originals remain local</span></div></div><button className="text-button muted" onClick={()=>setFiles([])}>Clear selection</button></div>}
               {files.length>0&&<div className="file-preview-list">{files.slice(0,3).map((file,index)=><div key={`${prettyName(file)}-${file.lastModified}-${index}`}><span>{prettyName(file)}</span><small>{formatBytes(file.size)}</small></div>)}{files.length>3&&<div className="file-more">+ {files.length-3} more files in this selection</div>}</div>}
               {(overCount||overSize||tooLargeInputs)&&<div className="validation-note"><AlertCircle size={15}/>{tooLargeInputs?`An image exceeds ${settings?.max_image_mb} MB or a PDF exceeds ${settings?.max_pdf_mb} MB.`:overCount?`Limit is ${settings?.max_batch_files} files.`:`Batch size exceeds ${settings?.max_batch_mb} MB.`}</div>}
-              <div className="mode-strip"><div className="mode-mark"><Sparkles size={16}/></div><div><b>Automatic AI processing</b><span>Multimodal extraction · original-language values</span></div><span className="mode-selected"><Check size={13}/> Selected</span></div>
+              {projectMode&&<fieldset className="projects options" disabled={loading}>
+                {!!project?.guide.conditional_fields.length&&<label>Batch series<input value={series} onChange={e=>setSeries(e.target.value)} placeholder="Enter the full batch identifier"/><small>Conditional fields apply to {project.guide.prefixes.join(', ')}</small></label>}
+                {!!project&&!!Object.keys(project.guide.classification).length&&<label>Expected document type<select value={typeHint} onChange={e=>setTypeHint(e.target.value)}>
+                  <option value="">Classify each image</option>
+                  {Object.keys(project.guide.classification).map(t=><option key={t}>{t}</option>)}
+                </select></label>}
+                <label>Maximum requests, including retries<input type="number" min={1} max={10000} value={budget||''} onChange={e=>{setBudget(Number(e.target.value));setFree(false)}}/></label>
+                <details><summary>Approved vision models</summary>
+                  {settings?.verified_models?.map(m=><label className="confirm" key={m}><input type="checkbox" disabled={models.length===1&&models.includes(m)} checked={models.includes(m)} onChange={e=>{
+                    setApprovedModels(e.target.checked?[...models,m]:models.filter(x=>x!==m));setFree(false);setExternalConsent(false)
+                  }}/>{m}{models[0]===m?' (primary)':''}</label>)}
+                  <p>Additional selections allow fallback for unavailable or invalid results.</p>
+                </details>
+                <label className="confirm"><input type="checkbox" checked={externalConsent} onChange={e=>setExternalConsent(e.target.checked)}/> I authorize sending these scans, relevant instructions and masked format examples to {models.map(m=>m.split(':')[0]).join(', ')||'the selected providers'}.</label>
+                <label className="confirm"><input type="checkbox" checked={free} onChange={e=>setFree(e.target.checked)}/> I confirmed free usage for this request limit on all selected accounts.</label>
+              </fieldset>}
+              {!projectMode&&<div className="mode-strip"><div className="mode-mark"><Sparkles size={16}/></div><div><b>Automatic AI processing</b><span>Multimodal extraction · original-language values</span></div><span className="mode-selected"><Check size={13}/> Selected</span></div>}
               {uploading&&<div className="uploading-line"><LoaderCircle size={15} className="spin"/><span>Uploading {uploading.index} of {uploading.total}</span><b>{uploading.name}</b></div>}
-              <div className="start-row"><button className="button button-primary start-button" onClick={()=>void runTask(()=>startBatch(false))} aria-describedby="start-reason" disabled={loading||!!startReason}><Sparkles size={17}/>{loading?'Preparing extraction...':'Start extraction'}</button>{batchId&&uploadBatchId===batchId&&!!files.length&&<button className="button button-outline" onClick={()=>void runTask(()=>startBatch(true))} disabled={loading||!!startReason}><RefreshCw size={15}/> Resume upload</button>}<span className="micro-copy"><ShieldCheck size={13}/> AI results are unverified</span></div>
+              <div className="start-row"><button className="button button-primary start-button" onClick={()=>void runTask(()=>startBatch(false))} aria-describedby="start-reason" disabled={loading||!!startReason}><Sparkles size={17}/>{loading?'Preparing extraction...':'Start extraction'}</button>{canResumeUpload&&!!files.length&&<button className="button button-outline" onClick={()=>void runTask(()=>startBatch(true))} disabled={loading||!!startReason}><RefreshCw size={15}/> Resume upload</button>}<span className="micro-copy"><ShieldCheck size={13}/> AI results are unverified</span></div>
               <div id="start-reason" className="micro-copy" aria-live="polite">{startReason}</div>
             </section>
           </div>
 
           <aside className="side-stack">
-            <section className="panel status-panel"><div className="side-heading"><div><p className="eyebrow">PROVIDER</p><h2>{settings?.primary_provider === 'auto' ? 'Automatic' : settings?.primary_provider || 'Provider'}</h2></div><div className={`provider-indicator ${connected&&settings?.api_key_configured?'on':''}`}>{connected&&settings?.api_key_configured?<Wifi size={16}/>:<CloudOff size={16}/>}</div></div><div className="provider-model">{settings?.primary_model||'qwen/qwen4-35b-a3b'}</div><p className="side-note">Image understanding and structured extraction</p><button className="side-link" onClick={()=>void openSettings()}>Connection and settings <ArrowRight size={14}/></button></section>
+            <section className="panel status-panel"><div className="side-heading"><div><p className="eyebrow">PROVIDER</p><h2>{projectMode?(models[0]?.split(':')[0]||'Unavailable'):settings?.primary_provider === 'auto' ? 'Automatic' : settings?.primary_provider || 'Provider' }</h2></div><div className={`provider-indicator ${connected&&settings?.api_key_configured?'on':''}`}>{connected&&settings?.api_key_configured?<Wifi size={16}/>:<CloudOff size={16}/>}</div></div><div className="provider-model">{projectMode?models[0]||'Vision check required':settings?.primary_model||'Select a provider'}</div><p className="side-note">{projectMode?'Based on saved image tests':'Image understanding and structured extraction'}</p>{Object.entries(settings?.cooldowns||{}).map(([provider,secs])=><p key={provider}>{provider} cooling down for {secs}s</p>)}<button className="side-link" onClick={()=>void openSettings()}>Connection and settings <ArrowRight size={14}/></button></section>
             <section className="panel progress-panel"><div className="side-heading"><div><p className="eyebrow">CURRENT BATCH</p><h2>{batch?batch.status:'Ready to begin'}</h2></div>{batch&&<span className={`status-pill ${statusTone(batch.status)}`}>{batch.status}</span>}</div>
-              {batch?<><div className="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{width:`${progress}%`}}/></div><div className="progress-caption"><b>{doneCount} of {batch.total} pages</b><span>{progress}%</span></div><div className="metric-grid"><Metric label="Queued" value={batch.counts.queued}/><Metric label="Processing" value={batch.counts.processing}/><Metric label="Completed" value={batch.counts.complete}/><Metric label="Failed" value={batch.counts.failed}/><Metric label="Unresolved" value={batch.counts.unresolved}/><Metric label="Excluded by guideline" value={batch.counts.excluded||0}/></div><div className="time-stats"><div><Clock3 size={15}/><span>Elapsed</span><b>{formatDuration(batch.elapsed_seconds)}</b></div><div><Activity size={15}/><span>Throughput</span><b>{batch.throughput_per_minute?`${batch.throughput_per_minute}/min`:'Calculating'}</b></div><div><ArrowRight size={15}/><span>Est. remaining</span><b>{formatDuration(batch.eta_seconds)}</b></div></div><div className="batch-controls">{['queued','processing'].includes(batch.status)&&<button className="button button-outline full-width" onClick={()=>void runTask(()=>batchAction('cancel'))}>Cancel queued work</button>}{batch.status==='cancelled'&&<button className="button button-outline full-width" onClick={()=>void runTask(()=>batchAction('resume'))}>Resume cancelled pages</button>}{batch.status!=='cancelled'&&(batch.counts.failed+batch.counts.unresolved)>0&&<button className="button button-quiet full-width" onClick={()=>void runTask(()=>batchAction('retry'))}><RefreshCw size={14}/> Retry unsuccessful files</button>}</div></>:<div className="empty-progress"><div className="empty-ring"><Activity size={21}/></div><p>Progress will appear here<br/>when a batch starts.</p><span>No statistics are shown until there is real processing data.</span></div>}
+              {batch?<><div className="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{width:`${progress}%`}}/></div><div className="progress-caption"><b>{doneCount} of {batch.total} pages</b><span>{progress}%</span></div><div className="metric-grid"><Metric label="Queued" value={batch.counts.queued}/><Metric label="Processing" value={batch.counts.processing}/><Metric label="Completed" value={batch.counts.complete}/><Metric label="Failed" value={batch.counts.failed}/><Metric label="Unresolved" value={batch.counts.unresolved}/><Metric label="Excluded by guideline" value={batch.counts.excluded||0}/></div><div className="time-stats"><div><Clock3 size={15}/><span>Elapsed</span><b>{formatDuration(batch.elapsed_seconds)}</b></div><div><Activity size={15}/><span>Throughput</span><b>{batch.throughput_per_minute?`${batch.throughput_per_minute}/min`:'Calculating'}</b></div><div><ArrowRight size={15}/><span>Est. remaining</span><b>{formatDuration(batch.eta_seconds)}</b></div></div>{batch.project&&<div className="project-files"><span>{batch.project.series||'Project batch'} ? v{batch.project.version}</span><span>{(JSON.parse(batch.project.models) as string[]).join(' / ')}</span><span>{batch.project.used} of {batch.project.budget} requests used ? {batch.project.duplicates} duplicate files</span></div>}<div className="batch-controls">
+              {batch.status==='processing'&&<button className="button button-outline full-width" onClick={()=>void runTask(()=>batchAction('pause'))}>Pause batch</button>}
+              {batch.status==='paused'&&<button className="button button-outline full-width" disabled={!!batch.project&&batch.project.used>=batch.project.budget&&(budget<=batch.project.budget||!free)} onClick={()=>void runTask(()=>batchAction('resume'))}>{batch.project&&budget>batch.project.budget&&free?'Resume with '+budget+' requests':'Resume batch'}</button>}
+              {batch.status==='paused'&&batch.project&&batch.project.used>=batch.project.budget&&<p>Raise the request cap and confirm available free usage to resume.</p>}{['queued','processing'].includes(batch.status)&&<button className="button button-outline full-width" onClick={()=>void runTask(()=>batchAction('cancel'))}>Cancel queued work</button>}{batch.status==='cancelled'&&<button className="button button-outline full-width" onClick={()=>void runTask(()=>batchAction('resume'))}>Resume cancelled pages</button>}{!['cancelled','paused'].includes(batch.status)&&(batch.counts.failed+batch.counts.unresolved)>0&&<button className="button button-quiet full-width" onClick={()=>void runTask(()=>batchAction('retry'))}><RefreshCw size={14}/> Retry unsuccessful files</button>}</div></>:<div className="empty-progress"><div className="empty-ring"><Activity size={21}/></div><p>Progress will appear here<br/>when a batch starts.</p><span>No statistics are shown until there is real processing data.</span></div>}
             </section>
-            <section className="privacy-card"><LockKeyhole size={16}/><div><b>Local-first workflow</b><span>Files are stored locally. Only guideline text and document images sent for inference leave the computer.</span></div></section>
+            <section className="privacy-card"><LockKeyhole size={16}/><div><b>Local-first workflow</b><span>Files are stored locally. Cloud requests use selected rules, masked examples and document images.</span></div></section>
           </aside>
         </div>
 
@@ -536,7 +758,20 @@ export default function App() {
       {(error||message)&&<div className={`toast ${error?'toast-error':'toast-success'}`} role={error?'alert':'status'}>{error?<AlertCircle size={16}/>:<Check size={16}/>}<span>{error||message}</span><button onClick={()=>{setError('');setMessage('')}} aria-label="Dismiss notification"><X size={15}/></button></div>}
     </main>
 
-    {settingsOpen&&settingsDraft&&<div className="modal-backdrop" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)setSettingsOpen(false)}}><section className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div className="modal-head"><div><p className="eyebrow">LOCAL CONFIGURATION</p><h2 id="settings-title">Provider settings</h2></div><button className="icon-button" onClick={()=>setSettingsOpen(false)} aria-label="Close settings"><X size={18}/></button></div><div className="connection-status"><span className={`connection-dot ${settings?.api_key_configured?'':'offline'}`}/><div><b>{settings?.api_key_configured?'API key configured':'API key not configured'}</b><span>{settings?.api_key_configured?'The key stays in the backend environment and is never sent to this page.':'No enabled provider has a configured key. Add NVIDIA_API_KEY to the project .env, then restart the backend. Gemini and Groq also need their provider enable flags set.'}</span></div><button className="button button-outline small" onClick={()=>void testConnection()} disabled={settingsBusy||!settings?.api_key_configured}>{settingsBusy?'Testing…':'Test connection'}</button></div><label className="setting-label">Primary provider<select value={settingsDraft.primary_provider} onChange={e=>chooseProvider(e.target.value)}><option value="auto">Automatic selection</option><option value="nvidia" disabled={!settings?.providers?.find(p=>p.provider==="nvidia")?.enabled||!settings?.providers?.find(p=>p.provider==="nvidia")?.credential_configured}>NVIDIA</option><option value="gemini" disabled={!settings?.providers?.find(p=>p.provider==="gemini")?.enabled||!settings?.providers?.find(p=>p.provider==="gemini")?.credential_configured}>Google Gemini</option><option value="groq" disabled={!settings?.providers?.find(p=>p.provider==="groq")?.enabled||!settings?.providers?.find(p=>p.provider==="groq")?.credential_configured}>Groq</option></select></label><label className="setting-label">Primary model (provider:model for an explicit model)<input value={settingsDraft.primary_model} onChange={e=>setDraft('primary_model',e.target.value)}/></label><label className="setting-label">Fallback model<input value={settingsDraft.fallback_model} onChange={e=>setDraft('fallback_model',e.target.value)}/></label><div className="setting-grid"><label className="setting-label">Request concurrency<input type="number" min="1" max="10" value={settingsDraft.max_concurrency} onChange={e=>setDraft('max_concurrency',Number(e.target.value))}/></label><label className="setting-label">Requests per minute<input type="number" min="1" max="300" value={settingsDraft.requests_per_minute} onChange={e=>setDraft('requests_per_minute',Number(e.target.value))}/></label></div><label className="setting-label">Processing mode<select value="automatic" disabled><option value="automatic">Automatic AI extraction</option></select></label><label className="fallback-toggle"><input type="checkbox" checked={settingsDraft.enable_fallback_model} onChange={e=>setDraft('enable_fallback_model',e.target.checked)}/><span><b>Allow automatic fallback model</b><small>Disabled by default. Enable only after confirming its account billing.</small></span></label><div className="usage-box"><div className="usage-head"><Activity size={16}/><b>Configured provider candidates</b></div>{(settings?.providers||[]).filter(p=>p.provider!=='nvidia-parse').map(p=><div key={p.provider}><span>{p.provider} · {p.enabled&&p.credential_configured?'Configured':p.enabled?'Credential required':'Disabled'}</span><b>{p.models?.map(m=>`${m.id}: ${m.check_status}`).join(' · ')||'No models configured'}</b></div>)}<div className="usage-head"><Activity size={16}/><b>Usage from provider responses</b></div><div><span>Requests with usage</span><b>{settings?.usage.requests_with_usage??0}</b></div><div><span>Input tokens</span><b>{settings?.usage.prompt_tokens??0}</b></div><div><span>Output tokens</span><b>{settings?.usage.completion_tokens??0}</b></div></div>{connectionMessage&&<p className="connection-message" role="status">{connectionMessage}</p>}<div className="modal-actions"><button className="button button-quiet" onClick={()=>setSettingsOpen(false)}>Close</button><button className="button button-primary" onClick={()=>void saveSettings()} disabled={settingsBusy}>Save settings</button></div></section></div>}
+    {settingsOpen&&settingsDraft&&<div className="modal-backdrop" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)setSettingsOpen(false)}}><section className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div className="modal-head"><div><p className="eyebrow">LOCAL CONFIGURATION</p><h2 id="settings-title">Provider settings</h2></div><button className="icon-button" onClick={()=>setSettingsOpen(false)} aria-label="Close settings"><X size={18}/></button></div><div className="connection-status"><span className={`connection-dot ${settings?.api_key_configured?'':'offline'}`}/><div><b>{settings?.api_key_configured?'API key configured':'API key not configured'}</b><span>{settings?.api_key_configured?'The key stays in the backend environment and is never sent to this page.':'No enabled provider has a configured key. Add NVIDIA_API_KEY to the project .env, then restart the backend. Gemini and Groq also need their provider enable flags set.'}</span></div><button className="button button-outline small" onClick={()=>void testConnection()} disabled={settingsBusy||!settings?.api_key_configured}>{settingsBusy?'Testing…':'Test connection'}</button></div><label className="setting-label">Primary provider<select value={settingsDraft.primary_provider} onChange={e=>chooseProvider(e.target.value)}><option value="auto">Automatic selection</option><option value="nvidia" disabled={!settings?.providers?.find(p=>p.provider==="nvidia")?.enabled||!settings?.providers?.find(p=>p.provider==="nvidia")?.credential_configured}>NVIDIA</option><option value="gemini" disabled={!settings?.providers?.find(p=>p.provider==="gemini")?.enabled||!settings?.providers?.find(p=>p.provider==="gemini")?.credential_configured}>Google Gemini</option><option value="groq" disabled={!settings?.providers?.find(p=>p.provider==="groq")?.enabled||!settings?.providers?.find(p=>p.provider==="groq")?.credential_configured}>Groq</option></select></label><label className="setting-label">Primary model (provider:model for an explicit model)<input value={settingsDraft.primary_model} onChange={e=>setDraft('primary_model',e.target.value)}/></label><label className="setting-label">Fallback model<input value={settingsDraft.fallback_model} onChange={e=>setDraft('fallback_model',e.target.value)}/></label><div className="setting-grid"><label className="setting-label">Request concurrency<input type="number" min="1" max="10" value={settingsDraft.max_concurrency} onChange={e=>setDraft('max_concurrency',Number(e.target.value))}/></label><label className="setting-label">Requests per minute<input type="number" min="1" max="300" value={settingsDraft.requests_per_minute} onChange={e=>setDraft('requests_per_minute',Number(e.target.value))}/></label></div><label className="setting-label">Processing mode<select value="automatic" disabled><option value="automatic">Automatic AI extraction</option></select></label><label className="fallback-toggle"><input type="checkbox" checked={settingsDraft.enable_fallback_model} onChange={e=>setDraft('enable_fallback_model',e.target.checked)}/><span><b>Allow automatic fallback model</b><small>Disabled by default. Enable only after confirming its account billing.</small></span></label><div className="usage-box"><div className="usage-head"><Activity size={16}/><b>Configured provider candidates</b></div>{(settings?.providers||[]).filter(p=>p.provider!=='nvidia-parse').map(p=><div key={p.provider}><span>{p.provider} · {p.enabled&&p.credential_configured?'Configured':p.enabled?'Credential required':'Disabled'}</span><b>{p.models?.map(m=>`${m.id}: ${m.check_status}`).join(' · ')||'No models configured'}</b></div>)}<div className="usage-head"><Activity size={16}/><b>Usage from provider responses</b></div><div><span>Requests with usage</span><b>{settings?.usage.requests_with_usage??0}</b></div><div><span>Input tokens</span><b>{settings?.usage.prompt_tokens??0}</b></div><div><span>Output tokens</span><b>{settings?.usage.completion_tokens??0}</b></div></div>{!!candidates.length&&<details className="projects"><summary>Verify a vision model with a synthetic scan</summary>
+      <select aria-label="Vision test model" value={testModel} onChange={e=>{setTestModel(e.target.value);setTestConsent(false)}}><option value="">Choose a model</option>{candidates.map(c=><option key={c}>{c}</option>)}</select>
+      <label className="confirm"><input type="checkbox" checked={testConsent} onChange={e=>setTestConsent(e.target.checked)}/> I confirmed free usage and authorize one synthetic image request.</label>
+      <button className="button button-outline" disabled={!testConsent||!testModel||settingsBusy} onClick={async()=>{
+        setSettingsBusy(true)
+        try{
+          const check=await request<{valid:boolean}>('/provider/verify-vision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:testModel,free_synthetic_request_authorized:testConsent})})
+          setConnectionMessage(check.valid?'Vision check passed.':'Returned values differed from the synthetic labels.')
+          setApprovedModels([]);setFree(false);setExternalConsent(false)
+          await refreshSettings()
+        }catch(e){setConnectionMessage((e as Error).message)}
+        finally{setTestConsent(false);setSettingsBusy(false)}
+      }}>Run vision check</button>
+    </details>}{connectionMessage&&<p className="connection-message" role="status">{connectionMessage}</p>}<div className="modal-actions"><button className="button button-quiet" onClick={()=>setSettingsOpen(false)}>Close</button><button className="button button-primary" onClick={()=>void saveSettings()} disabled={settingsBusy}>Save settings</button></div></section></div>}
 
     {selectedRecord&&<div className="modal-backdrop" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)setSelectedRecord(null)}}><section className="modal detail-modal" role="dialog" aria-modal="true" aria-labelledby="record-title"><div className="modal-head"><div><p className="eyebrow">SOURCE EVIDENCE</p><h2 id="record-title">{recordSource(selectedRecord)||'Extracted record'}</h2></div><button className="icon-button" onClick={()=>setSelectedRecord(null)} aria-label="Close record details"><X size={18}/></button></div><div className="detail-grid">{Object.entries(selectedRecord).filter(([key])=>!key.startsWith('_')).map(([key,value])=><div key={key}><span>{key}</span><b>{recordValue(value)}</b></div>)}</div>{Array.isArray(selectedRecord._evidence)&&<div className="evidence-box"><b>Evidence excerpts</b>{(selectedRecord._evidence as string[]).length?(selectedRecord._evidence as string[]).map((item,index)=><blockquote key={index}>{item}</blockquote>):<span>No excerpt returned for this record.</span>}</div>}<div className="unverified-note"><ShieldCheck size={16}/> AI-generated · Unverified · {String(selectedRecord._provider || "")} {String(selectedRecord._model || "")}</div></section></div>}
 

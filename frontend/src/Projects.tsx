@@ -1,0 +1,184 @@
+import {useEffect, useRef, useState} from 'react'
+import {BookOpenText, Check, FileSpreadsheet, LoaderCircle, Plus} from 'lucide-react'
+
+type Entry={project_id:string;version:number;name:string;status:'select'|'review'|'approved'}
+type Column={key:string;address:string;header:string;format:string;types:string[];markers:string[];zero_padded:boolean}
+export type Profile=Entry & {
+  selected:string;choices:string[];guideline:{name:string};reference:{name:string}
+  template:{columns:Column[];sheets:{name:string;example_count:number}[]}
+  guide:{placements:{row:number;sheet:string}[];warnings:string[];definitions:Record<string,{description?:string}>;conditional_fields:string[]
+    classification:Record<string,{description:string}>;checkpoints:{applied:boolean}[];prefixes:string[];rules:string[]}
+  mappings:Record<string,string>;adjacent_record_key?:string;continuation_type?:string;duplicate_policy?:string;instructions?:string
+}
+const idOf=(p:Entry)=>p.project_id+'/'+p.version
+const stored='archive.project'
+async function api<T>(url='',init?:RequestInit):Promise<T>{
+  const res=await fetch('/api/projects'+url,init)
+  const data=await res.json()
+  if(!res.ok) throw new Error(typeof data.detail==='string'?data.detail:'Check project files and configuration.')
+  return data
+}
+export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>void;locked:boolean;model?:string}){
+  const [list,setList]=useState<Entry[]>([])
+  const [profile,setProfile]=useState<Profile|null>(null)
+  const [editing,setEditing]=useState(false)
+  const [replace,setReplace]=useState(false)
+  const [busy,setBusy]=useState(false)
+  const [error,setError]=useState('')
+  const [review,setReview]=useState(false)
+  const [all,setAll]=useState(false)
+  const [visual,setVisual]=useState('')
+  const [permit,setPermit]=useState(false)
+  const [analysis,setAnalysis]=useState('')
+  const [choice,setChoice]=useState('')
+  const [bindings,setBindings]=useState<Record<string,string>>({})
+  const [continuation,setContinuation]=useState('')
+  const [adjacent,setAdjacent]=useState('')
+  const [duplicate,setDuplicate]=useState('skip')
+  const [notes,setNotes]=useState('')
+  const form=useRef<HTMLFormElement>(null)
+  function show(p:Profile|null){
+    setVisual('');setPermit(false);setAnalysis('')
+    setProfile(p);setChoice(p?.selected||'');setReplace(false);setReview(false);setEditing(false)
+    setBindings(p?.mappings||{});setAll(false);setNotes(p?.instructions||'')
+    setContinuation(p?.continuation_type||'');setAdjacent(p?.adjacent_record_key||'');setDuplicate(p?.duplicate_policy||'skip')
+    if(p) localStorage.setItem(stored,idOf(p))
+    else localStorage.removeItem(stored)
+    onChange(p?.status==='approved'?p:null)
+  }
+  async function run(action:()=>Promise<Profile|null>){
+    setBusy(true);setError('')
+    try{
+      const p=await action()
+      show(p)
+      setList(await api<Entry[]>())
+    }catch(e){setError((e as Error).message)}
+    finally{setBusy(false)}
+  }
+  useEffect(()=>{
+    let active=true
+    setBusy(true)
+    void api<Entry[]>().then(async rows=>{
+      if(!active)return
+      setList(rows)
+      const entry=rows.find(p=>idOf(p)===localStorage.getItem(stored))||rows[0]
+      if(entry){
+        const p=await api<Profile>('/'+idOf(entry))
+        if(active)show(p)
+      }
+    }).catch(()=>{if(active)setError('Could not open projects. Check the local server.')}).finally(()=>{if(active)setBusy(false)})
+    return ()=>{active=false}
+  },[])
+  function prepare(){
+    const data=new FormData(form.current!)
+    for (const field of ['guideline','reference']){
+      if(!(data.get(field) as File)?.name)data.delete(field)
+    }
+    if(profile){
+      data.set('project_id',profile.project_id);data.set('version',String(profile.version))
+      if(profile.status==='select')data.set('selected',choice)
+    }
+    void run(()=>api('',{method:'POST',body:data}))
+  }
+  const p=profile
+  const columns=p?.template?.columns||[]
+  const remaining=columns.filter(c=>!bindings[c.key])
+  const types=Object.keys(p?.guide?.classification||{})
+  const unresolved=columns.filter(c=>!p?.mappings[c.key])
+  const latest=!p||list.find(item=>item.project_id===p.project_id)?.version===p.version
+  return <section className="panel workflow-panel projects">
+    <div className="panel-heading"><div className="step-badge">01</div><div><h2>Project</h2><p>Saved guidelines and reference workbook</p></div></div>
+    <fieldset disabled={busy||locked}>
+      <div className="project-chooser"><select aria-label="Saved project" value={p?idOf(p):''} onChange={event=>{
+        const id=event.target.value;void run(()=>id?api('/'+id):Promise.resolve(null))
+      }}>
+        <option value="">Create a project</option>
+        {list.map(item=><option key={idOf(item)} value={idOf(item)}>{item.name} · v{item.version} · {item.status==='select'?'Select specification':item.status==='review'?'Review mappings':'Approved'}</option>)}
+      </select>
+      {p&&<button className="button button-outline" onClick={()=>show(null)}><Plus size={15}/> New project</button>}</div>
+      {p&&<div className="project-files">
+        <a href={'/api/projects/'+idOf(p)+'/original/guideline'}><BookOpenText size={15}/>{p.guideline.name}</a>
+        <a href={'/api/projects/'+idOf(p)+'/original/reference'}><FileSpreadsheet size={15}/>{p.reference.name}</a>
+        {columns.length>0&&<span>{columns.length} columns · {p.template.sheets.reduce((n,s)=>n+s.example_count,0)} example rows · {p.guide.checkpoints.filter(c=>c.applied).length} saved sections used</span>}
+      </div>}
+      {(!p||replace||p.status==='select')&&<form ref={form} key={p?idOf(p):'new'} onSubmit={e=>{e.preventDefault();prepare()}}>
+        <label>Project name<input name="name" defaultValue={p?.name} required maxLength={120}/></label>
+        {p?.status==='select'?<label>Guideline specification<select required value={choice} onChange={e=>setChoice(e.target.value)}>
+          <option value="">Select one project</option>{p.choices.map(x=><option key={x}>{x}</option>)}
+        </select></label>:<>
+          {replace&&<p>Leave either file empty to reuse the saved original. Earlier versions remain available.</p>}
+          <label>Guidelines<input name="guideline" type="file" required={!replace} accept=".xlsx,.txt,.md,.json"/></label>
+          <label>Reference Excel · examples or blank template<input name="reference" type="file" required={!replace} accept=".xlsx"/></label>
+        </>}
+        <div className="inline-actions"><button type="submit" className="button button-primary">Compile locally</button>
+        {replace&&<button type="button" className="text-button" onClick={()=>show(p)}>Cancel</button>}</div>
+      </form>}
+      {p&&p.status!=='select'&&!replace&&latest&&<div className="inline-actions">
+        {p.status==='approved'&&<button className="text-button" onClick={()=>{if(editing)show(p);else{setEditing(true);onChange(null)}}}>{editing?'Discard edits':'Edit configuration'}</button>}
+        <button className="text-button" onClick={()=>{setReplace(true);onChange(null)}}>Replace project files</button>
+      </div>}
+      {p&&!replace&&(p.status==='review'||editing)&&<div className="mapping-review">
+        <b>{p.selected||p.name} · {remaining.length} {remaining.length===1?'mapping':'mappings'} to resolve</b>
+        <details open={!!p.guide.warnings.length}><summary>Guideline checks ({p.guide.warnings.length})</summary>
+          <ul>{p.guide.warnings.map(w=><li key={w}>{w}</li>)}</ul>
+        </details>
+        <details><summary>Classification and general rules</summary>
+          {types.map(t=><p key={t}><b>{t}</b> {p.guide.classification[t].description}</p>)}
+          {p.guide.rules.map(r=><p key={r}>{r}</p>)}
+        </details>
+        {!!p.guide.placements?.length&&<details><summary>View embedded examples ({p.guide.placements.length})</summary>
+          <select aria-label="Embedded example" value={visual} onChange={e=>{setVisual(e.target.value);setPermit(false);setAnalysis('')}}>
+            <option value="">Select an example to display locally</option>
+            {p.guide.placements.map((v,i)=><option key={i} value={String(i)}>{i+1}. {v.sheet} ? row {v.row||'unknown'}</option>)}
+          </select>
+          {visual&&<>
+            <a target="_blank" rel="noreferrer" href={'/api/projects/'+idOf(p)+'/visuals/'+visual}><img loading="lazy" style={{maxHeight:420,objectFit:'contain'}} src={'/api/projects/'+idOf(p)+'/visuals/'+visual} alt="Embedded guideline example"/></a>
+            {model&&<><label className="confirm"><input type="checkbox" checked={permit} onChange={e=>setPermit(e.target.checked)}/> I authorize one free request to {model} with this example and nearby guideline text.</label>
+              <button className="button button-outline" disabled={!permit} onClick={async()=>{
+                setBusy(true);setError('')
+                try{
+                  const response=await api<{cached:boolean;interpretation:object}>('/'+idOf(p)+'/visuals/'+visual+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,authorized_free_request:true})})
+                  setAnalysis((response.cached?'Saved interpretation':'New interpretation')+'\n'+JSON.stringify(response.interpretation,null,2))
+                }catch(e){setError((e as Error).message)}
+                finally{setBusy(false);setPermit(false)}
+              }}>Interpret this example</button></>}
+            {analysis&&<><p>Check the interpretation and add any applicable instructions below. Example values are excluded from new records.</p><textarea readOnly value={analysis} aria-label="Example interpretation"/></>}
+          </>}
+        </details>}
+        <button className="text-button" onClick={()=>setAll(!all)}>{all?'Show originally unresolved':'Review all '+columns.length+' columns'}</button>
+        <div className="project-columns">{(all?columns:unresolved).map(c=><div key={c.key}>
+          <label>{c.address} · {c.header}
+            <select aria-label={'Map '+c.key} value={bindings[c.key]||''} onChange={e=>{setBindings({...bindings,[c.key]:e.target.value});setReview(false)}}>
+              <option value="">Choose mapping</option>
+              {!!types.length&&<option value="@class">Document classification</option>}
+              <option value="@literal">Extract using the header and approved rules</option>
+              <option value="@filename">Image filename</option><option value="@page">Page number</option><option value="@blank">Leave blank</option>
+              {Object.keys(p.guide.definitions).map(k=><option key={k}>{k}</option>)}
+            </select>
+          </label>
+          {types.length>0&&!bindings[c.key]&&c.header.toLowerCase()==='doctype'&&<small>Choose Document classification if this column holds the image type. Check the separate abbreviation field before approval.</small>}
+          <small>{c.format} {c.zero_padded?'· Keep leading zeros':''} {p.guide.definitions[bindings[c.key]]?.description}</small>
+        </div>)}</div>
+        <details open={!!types.length}><summary>Continuation, duplicate and extraction rules</summary>
+          {!!types.length&&<label>Continuation page type<select value={continuation} onChange={e=>setContinuation(e.target.value)}>
+            <option value="">No automatic page joins by type</option>{types.map(t=><option key={t}>{t}</option>)}
+          </select></label>}
+          <label>Shared record key<select value={adjacent} onChange={e=>setAdjacent(e.target.value)}>
+            <option value="">No shared key</option>{columns.map(c=><option key={c.key}>{c.key}</option>)}
+          </select></label>
+          <label>Identical scans<select value={duplicate} onChange={e=>setDuplicate(e.target.value)}>
+            <option value="skip">Keep the first scan in filename order</option>
+            {types.includes('Duplicate')&&<option value="classify">Mark later copies as Duplicate</option>}
+          </select></label>
+          <label>Additional approved instructions<textarea value={notes} onChange={e=>setNotes(e.target.value)}/></label>
+        </details>
+        <label className="confirm"><input type="checkbox" checked={review} onChange={e=>setReview(e.target.checked)}/> I reviewed the specification, warnings, rules and mappings.</label>
+        <button disabled={!review||!!remaining.length||!latest} className="button button-primary" onClick={()=>void run(()=>api('/'+p.project_id+'/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+          version:p.version,reviewed:review,mappings:bindings,continuation_type:continuation,adjacent_record_key:adjacent||null,duplicate_policy:duplicate,instructions:notes,
+        })}))}><Check size={15}/>{editing?'Save as new version':'Approve project'}</button>
+      </div>}
+    </fieldset>
+    {busy&&<p className="inline-actions" role="status"><LoaderCircle className="spin" size={16}/> Reading local project files…</p>}
+    {error&&<p className="validation-note" role="alert">{error}</p>}
+  </section>
+}

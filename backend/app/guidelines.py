@@ -52,6 +52,7 @@ class GuidelineInspection:
     unresolved_visuals: list[str] | None = None
     sheets_with_text: list[str] | None = None
     exclusion_lists: list[dict[str, Any]] | None = None
+    cell_rows: dict | None = None
 
 
 def _local(tag: str) -> str:
@@ -108,6 +109,7 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
     max_image_total = settings.max_guideline_image_total_mb * 1024 * 1024
     warnings: list[str] = []
     sections: list[str] = []
+    cell_rows = {}
     images: list[VisualExample] = []
     sheet_names: list[str] = []
     formatting_notes: list[str] = []
@@ -256,7 +258,10 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
                                     notes.append((row or 0,"Drawing text",value))
                             for blip in anchor.iter(f"{NS_A}blip"):
                                 image_rid=blip.get(f"{NS_REL}embed"); target=draw_rels.get(image_rid or "")
-                                if target: refs.append({"path":_resolve(posixpath.dirname(drawing),target),"row":row})
+                                if target:
+                                    col = anchor.findtext(f"{NS_DRAW}from/{NS_DRAW}col")
+                                    refs.append({"path":_resolve(posixpath.dirname(drawing),target),"row":row,
+                                                 "column":int(col)+1 if col is not None else None})
                 except ValueError as exc:
                     if note_chars>settings.max_guideline_text_chars: raise
                     warnings.append(f"Invalid drawing anchor on worksheet '{name}'.")
@@ -369,6 +374,8 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
                                     raise ValueError("Structured exclusion values exceed the configured safe text budget.")
                                 if value.strip(): exclusion_values.append(value.strip())
                         if cells:
+                            if not is_exclusion_data:
+                                cell_rows.setdefault(sheet_name, []).append((row_index, row_cells))
                             sheets_with_text.add(sheet_name)
                             row_text = f"Worksheet: {sheet_name}; row {row_index}: " + " | ".join(cells)
                             if len(row_text) > settings.max_guideline_text_chars:
@@ -464,7 +471,8 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
                 row=ref["row"]
                 context="\n".join(redact_exclusion_cells(line) for line in nearby.get(row,[])) if row else ""
                 if not context: context=f"Visual example {index} on worksheet '{sheet_name}'; no nearby cell text was available."
-                placement={"sheet":sheet_name,"row":row,"context":context}
+                placement={"sheet":sheet_name,"row":row,"context":context,"column":ref["column"],
+                           "media":media_path}
                 if media_path in media_by_path:
                     visual=media_by_path[media_path]
                     if visual.placements is None: visual.placements=[]
@@ -521,4 +529,4 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
     return GuidelineInspection(sections,images,sheet_names,warnings,text_chars,rows_read,formatting_notes,
                                nonempty_cells,raw_cell_text_characters,
                                visual_placements,len({ref["path"] for refs in image_refs.values() for ref in refs}),
-                               images_reused,excluded_visuals,unresolved_visuals,sorted(sheets_with_text),exclusion_lists)
+                images_reused,excluded_visuals,unresolved_visuals,sorted(sheets_with_text),exclusion_lists,cell_rows)

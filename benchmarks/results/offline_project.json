@@ -1,0 +1,41 @@
+{
+  "source": "Windows OCR and synthetic form parser, no cloud inference",
+  "seconds": 2.552,
+  "images": 6,
+  "rows": 8,
+  "local_calls": 6,
+  "external_calls": 0,
+  "tokens": 0,
+  "fields": 32,
+  "correct": 29,
+  "accuracy": 0.9062,
+  "errors": [
+    {
+      "file": "page2.png",
+      "column": "location",
+      "expected": "Parma",
+      "actual": null
+    },
+    {
+      "file": "page3.png",
+      "column": "name",
+      "expected": "Mar\u00eda Garc\u00eda",
+      "actual": "Marfa Garcia"
+    },
+    {
+      "file": "page5.png",
+      "column": "date",
+      "expected": "3 ao\u00fbt 1902",
+      "actual": "3 ao\u00fct 1902"
+    }
+  ],
+  "batch_counts": {
+    "queued": 0,
+    "processing": 0,
+    "complete": 5,
+    "failed": 0,
+    "unresolved": 1,
+    "cancelled": 0,
+    "excluded": 0
+  }
+}

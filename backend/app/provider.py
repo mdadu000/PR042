@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import base64
 import random
 import time
@@ -63,14 +64,32 @@ def _strict_openai_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return visit(schema)
 
 
+single_attempt = ContextVar("single_attempt", default=False)
+
+
+def retry_delay(exc, attempt=0):
+    headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+    value = headers.get("retry-after") or headers.get("Retry-After")
+    if value:
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            try:
+                return max(0.0, parsedate_to_datetime(value).timestamp()-time.time())
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return min(20.0, 0.5*2**attempt + random.random())
+
+
 class ProviderError(RuntimeError):
     """Safe, user-facing provider failure without credentials or payload data."""
 
-    def __init__(self, message: str, *, quota_exhausted: bool = False, status_code: int | None = None, attempts: int = 1):
+    def __init__(self, message: str, *, quota_exhausted: bool = False, status_code: int | None = None, attempts: int = 1, retry_after: float = 0):
         super().__init__(message)
         self.quota_exhausted = quota_exhausted
         self.status_code = status_code
         self.attempts = attempts
+        self.retry_after = retry_after
 
 
 class NVIDIAProvider:
@@ -123,20 +142,12 @@ class NVIDIAProvider:
                 if not retryable:
                     detail="Check the model's parameters and schema." if status in (400,422) else "Check provider settings."
                     raise ProviderError(f"NVIDIA rejected the request (HTTP {status or 'unknown'}). {detail}",status_code=status,attempts=attempt+1) from None
-                if attempt >= self.settings.max_retries:
+                if single_attempt.get() or attempt >= self.settings.max_retries:
                     detail = "rate limit" if status == 429 else "temporary service error"
-                    raise ProviderError(f"NVIDIA {detail} retries exhausted.",quota_exhausted=(status==429),status_code=status,attempts=attempt+1) from None
-                retry_after = getattr(getattr(exc, "response", None), "headers", {}).get("retry-after")
-                try:
-                    delay = min(30.0, max(0.0, float(retry_after))) if retry_after else min(20.0, 0.5 * 2**attempt + random.random())
-                except ValueError:
-                    try:
-                        delay = min(30.0, max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time()))
-                    except (TypeError, ValueError, OverflowError):
-                        delay = min(20.0, 0.5 * 2**attempt + random.random())
-                await asyncio.sleep(delay)
+                    raise ProviderError(f"NVIDIA {detail} retries exhausted.",quota_exhausted=(status==429 and not single_attempt.get()),status_code=status,attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
+                await asyncio.sleep(retry_delay(exc,attempt))
             except (APITimeoutError, APIConnectionError):
-                if attempt >= self.settings.max_retries:
+                if single_attempt.get() or attempt >= self.settings.max_retries:
                     raise ProviderError("NVIDIA request timed out or could not connect after retries.",attempts=attempt+1) from None
                 await asyncio.sleep(min(20.0, 0.5 * 2**attempt + random.random()))
 

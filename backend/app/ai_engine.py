@@ -12,6 +12,7 @@ import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from .config import Settings
+from .provider import retry_delay, single_attempt
 from .provider import NVIDIAProvider, ProviderError, guideline_prompt
 
 
@@ -50,7 +51,7 @@ class GoogleGeminiAdapter:
         if settings.gemini_api_key:
             from google import genai
             self.client = genai.Client(api_key=settings.gemini_api_key,
-                                       http_options=genai.types.HttpOptions(timeout=int(settings.request_timeout_seconds * 1000)))
+                                       http_options=genai.types.HttpOptions(retry_options=genai.types.HttpRetryOptions(attempts=1), timeout=int(settings.request_timeout_seconds * 1000)))
         self.semaphore = asyncio.Semaphore(max(1,min(settings.max_concurrency, settings.gemini_max_concurrency)))
         self._times: list[float] = []
         self._rate_lock = asyncio.Lock()
@@ -95,15 +96,15 @@ class GoogleGeminiAdapter:
                 if status == 404:
                     raise ProviderError("Gemini model or endpoint was not found (HTTP 404); confirm account access and model ID.",status_code=404, attempts=attempt+1) from None
                 if status == 402 or (status == 429 and _quota_error(exc)):
-                    raise ProviderError("Gemini quota or credits are exhausted.", quota_exhausted=True,status_code=status, attempts=attempt+1) from None
+                    raise ProviderError("Gemini quota or credits are exhausted.", quota_exhausted=True,status_code=status, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
                 if status == 429:
-                    if attempt >= self.settings.max_retries:
-                        raise ProviderError("Gemini rate limit retries exhausted; queue paused for quota check.", quota_exhausted=True,status_code=429, attempts=attempt+1) from None
+                    if single_attempt.get() or attempt >= self.settings.max_retries:
+                        raise ProviderError("Gemini rate limit retries exhausted; queue paused for quota check.", quota_exhausted=not single_attempt.get(),status_code=429, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
                     await asyncio.sleep(_retry_delay(exc, attempt))
                     continue
                 if status is not None and status < 500 and status != 408:
                     raise ProviderError(f"Gemini request was rejected (HTTP {status}); check the model's supported schema and parameters.",status_code=status, attempts=attempt+1) from None
-                if attempt >= self.settings.max_retries:
+                if single_attempt.get() or attempt >= self.settings.max_retries:
                     raise _retry_failure("Gemini", exc, attempt + 1) from None
                 await asyncio.sleep(_retry_delay(exc, attempt))
         raise ProviderError("Gemini request failed after bounded retries.")
@@ -155,10 +156,10 @@ class GoogleGeminiAdapter:
                 if status in (401,403,404) or (status and status<500 and status not in (408,429)):
                     raise _safe_provider_error("Gemini",exc) from None
                 if status==429 and _quota_error(exc):
-                    raise ProviderError("Gemini quota or credits are exhausted.",quota_exhausted=True,status_code=429, attempts=attempt+1) from None
+                    raise ProviderError("Gemini quota or credits are exhausted.",quota_exhausted=not single_attempt.get(),status_code=429, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
                 if attempt>=self.settings.max_retries:
                     if status==429:
-                        raise ProviderError("Gemini rate limit retries exhausted; queue paused for quota check.",quota_exhausted=True,status_code=429, attempts=attempt+1) from None
+                        raise ProviderError("Gemini rate limit retries exhausted; queue paused for quota check.",quota_exhausted=not single_attempt.get(),status_code=429, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
                     raise _retry_failure("Gemini", exc, attempt + 1) from None
                 await asyncio.sleep(_retry_delay(exc,attempt))
         usage = getattr(response, "usage_metadata", None)
@@ -212,14 +213,14 @@ class GroqAdapter:
                 if status == 404:
                     raise ProviderError("Groq model or endpoint was not found (HTTP 404).",status_code=404, attempts=attempt+1) from None
                 if status == 402 or (status == 429 and _quota_error(exc)):
-                    raise ProviderError("Groq quota or credits are exhausted.", quota_exhausted=True,status_code=status, attempts=attempt+1) from None
+                    raise ProviderError("Groq quota or credits are exhausted.", quota_exhausted=True,status_code=status, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
                 if status == 429:
-                    if attempt >= self.settings.max_retries:
-                        raise ProviderError("Groq rate limit retries exhausted; queue paused for quota check.", quota_exhausted=True,status_code=429, attempts=attempt+1) from None
+                    if single_attempt.get() or attempt >= self.settings.max_retries:
+                        raise ProviderError("Groq rate limit retries exhausted; queue paused for quota check.", quota_exhausted=not single_attempt.get(),status_code=429, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
                     await asyncio.sleep(_retry_delay(exc, attempt)); continue
                 if status is not None and status < 500 and status != 408:
                     raise ProviderError(f"Groq request was rejected (HTTP {status}); check the model's supported parameters.",status_code=status, attempts=attempt+1) from None
-                if attempt >= self.settings.max_retries:
+                if single_attempt.get() or attempt >= self.settings.max_retries:
                     raise _retry_failure("Groq", exc, attempt + 1) from None
                 await asyncio.sleep(_retry_delay(exc, attempt))
         raise ProviderError("Groq request failed after bounded retries.")
@@ -320,6 +321,18 @@ class AIEngine:
             elif result.get("valid"):
                 tested.append(key)
         return tested+untested
+
+    def verified_models(self):
+        choices = []
+        for key in dict.fromkeys([self.primary_model(), *self._vision_candidates(),
+                                  *(key for key, task in self.checks if task=="vision")]):
+            if not self.checks.get((key, "vision"), {}).get("valid"):
+                continue
+            try:
+                choices.append(self.validate_vision(key))
+            except ProviderError:
+                continue
+        return choices
 
     def fallback_model(self):
         if self.settings.ai_fallback_model:
@@ -530,11 +543,7 @@ def _quota_error(exc: Exception) -> bool:
 
 
 def _retry_delay(exc: Exception, attempt: int) -> float:
-    response=getattr(exc,"response",None)
-    headers=getattr(response,"headers",{}) or {}
-    retry=headers.get("retry-after") or headers.get("Retry-After")
-    try: return min(60.0,max(0.0,float(retry))) if retry else min(20.0,0.5*(2**attempt)+random.random())
-    except (TypeError,ValueError): return min(20.0,0.5*(2**attempt)+random.random())
+    return retry_delay(exc, attempt)
 
 
 def _safe_provider_error(label: str, exc: Exception) -> ProviderError:

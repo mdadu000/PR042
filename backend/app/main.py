@@ -18,9 +18,10 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, ValidationError
 
 from .config import get_settings
-from .provider import NVIDIAProvider, ProviderError
+from . import projects
+from .provider import NVIDIAProvider, ProviderError, single_attempt
 from .ai_engine import AIEngine
-from .batches import BatchService, GuidelineResponseError, suggest_mappings
+from .batches import BatchService, GuidelineResponseError, suggest_mappings, _parse_guideline_response
 from .schemas import ExtractionSpec
 from .saved_guidelines import (GuidelineChanged, check_revision, detail, fields_for_template,
                                read_spec, saved_guidelines)
@@ -74,7 +75,8 @@ async def protect_multipart_spool(request: Request, call_next):
         raw=request.headers.get("content-length")
         if raw and raw.isdigit():
             size=int(raw); path=request.url.path
-            if path=="/api/guidelines/interpret": limit=settings.max_guideline_mb*1024**2+2*1024**2
+            if path=="/api/projects": limit=(settings.max_guideline_mb+settings.max_template_mb+2)*1024**2
+            elif path=="/api/guidelines/interpret": limit=settings.max_guideline_mb*1024**2+2*1024**2
             elif path=="/api/templates/inspect" or path=="/api/batches/init": limit=settings.max_template_mb*1024**2+2*1024**2
             elif path=="/api/batches": limit=settings.max_batch_mb*1024**2+8*1024**2
             elif path.endswith("/uploads"): limit=settings.max_pdf_mb*1024**2+2*1024**2
@@ -104,6 +106,8 @@ async def _settings_payload():
         async with db.execute("SELECT COUNT(*),COALESCE(SUM(prompt_tokens),0),COALESCE(SUM(completion_tokens),0) FROM usage") as cur:
             usage=await cur.fetchone()
     catalogs=provider.model_catalog()
+    async with batch_service._db() as db:
+        cooldowns = dict(await db.execute_fetchall("SELECT provider,CAST(until-strftime('%s','now') AS INTEGER) FROM cooldowns WHERE until>CAST(strftime('%s','now') AS INTEGER)"))
     any_ready=any(entry["enabled"] and entry["credential_configured"] for entry in catalogs if entry["provider"] != "nvidia-parse")
     return {"api_key_configured":any_ready,"primary_provider":settings.ai_provider,"primary_model":provider.primary_model(),
             "fallback_model":provider.fallback_model(),"max_concurrency":settings.max_concurrency,
@@ -114,7 +118,7 @@ async def _settings_payload():
             "max_image_mb":settings.max_image_mb,"max_pdf_mb":settings.max_pdf_mb,
             "concurrent_uploads":settings.concurrent_uploads,"min_free_disk_gb":settings.min_free_disk_gb,
             "usage":{"requests_with_usage":usage[0],"prompt_tokens":usage[1],"completion_tokens":usage[2],"total_tokens":usage[1]+usage[2]},
-            "providers":catalogs}
+            "providers":catalogs,"verified_models":provider.verified_models(),"cooldowns":cooldowns}
 
 
 @app.get("/api/settings")
@@ -159,6 +163,114 @@ async def update_runtime_settings(payload: SettingsUpdate):
     provider.update_concurrency(payload.max_concurrency)
     await batch_service.save_runtime_settings(values)
     return await _settings_payload()
+
+
+@app.get("/api/projects")
+async def list_projects():
+    return await projects.profiles(batch_service)
+
+
+@app.get("/api/projects/{pid}/{version}")
+async def get_project(pid:str,version:int):
+    try:
+        return await projects.profile(batch_service,pid,version)
+    except ValueError as exc:
+        raise HTTPException(404,str(exc)) from None
+
+
+@app.get("/api/projects/{pid}/{version}/original/{kind}")
+async def project_original(pid:str,version:int,kind:Literal["guideline","reference"]):
+    p = await get_project(pid,version)
+    info = p[kind]
+    return FileResponse(projects.original(batch_service,kind+"s",info), filename=info["name"])
+
+
+@app.get("/api/projects/{pid}/{version}/visuals/{index}")
+async def visual_example(pid:str, version:int, index:int):
+    p=await get_project(pid,version)
+    try:
+        data,mime=await asyncio.to_thread(projects.visual_bytes,batch_service,p,index)
+    except (KeyError,ValueError,IndexError):
+        raise HTTPException(404,"Example unavailable. Check the original workbook.") from None
+    return Response(content=data,media_type=mime)
+
+
+class VisualReview(BaseModel):
+    model: str
+    authorized_free_request: bool
+
+
+visual_lock=asyncio.Lock()
+
+
+@app.post("/api/projects/{pid}/{version}/visuals/{index}/review")
+async def review_visual(pid:str,version:int,index:int,payload:VisualReview):
+    if not payload.authorized_free_request or payload.model not in provider.verified_models():
+        raise HTTPException(403,"Confirm one free, authorized vision request for this example.")
+    p=await get_project(pid,version)
+    async with visual_lock:
+        try:
+            image=await asyncio.to_thread(projects.visual_bytes,batch_service,p,index)
+            key,context=await asyncio.to_thread(projects.visual_context,batch_service,p,index)
+        except (KeyError,IndexError,ValueError,OSError):
+            raise HTTPException(404,"Missing or changed example. Restore the original guideline.") from None
+        async with batch_service._db() as db:
+            ids = [p["fingerprint"],p["guideline"]["sha256"],*p.get("legacy_ids",[])]
+            marks = ",".join("?" for _ in ids)
+            saved=await db.execute_fetchall(f"SELECT result_json FROM guideline_sections WHERE kind='visual' AND section_key=? AND checksum IN ({marks})",
+                                           (key,*ids))
+            if saved:
+                return {"cached":True,"interpretation":json.loads(saved[0][0])}
+            if await db.execute_fetchall("SELECT until FROM cooldowns WHERE provider=? AND until>CAST(strftime('%s','now') AS INTEGER)",(payload.model.split(":")[0],)):
+                raise HTTPException(429,"The provider is cooling down.")
+            token=single_attempt.set(True)
+            try:
+                result=await _call(lambda:provider.interpret_guidelines(payload.model,context,[image]))
+                part=_parse_guideline_response(result,"visual example")
+            except (GuidelineResponseError,ProviderError):
+                raise HTTPException(422,"The example could not be interpreted. Review it manually.") from None
+            finally:
+                single_attempt.reset(token)
+            raw=part.model_dump_json(exclude_none=True)
+            await db.execute("INSERT OR IGNORE INTO guideline_sections(checksum,section_key,kind,source_ref,result_json) VALUES(?,?,'visual',?,?)",
+                             (p["guideline"]["sha256"],key,str(index),raw))
+            await db.commit()
+            return {"cached":False,"interpretation":json.loads(raw)}
+
+
+@app.post("/api/projects")
+async def prepare_project(name:str=Form(...),guideline:UploadFile|None=File(None),reference:UploadFile|None=File(None),
+                          selected:str=Form(""),project_id:str=Form(""),version:int=Form(0)):
+    try:
+        return await projects.prepare(batch_service,name,guideline,reference,selected,project_id,version)
+    except (ValidationError, UnicodeError):
+        raise HTTPException(422,"Check guideline encoding and extraction schema.") from None
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from None
+
+
+@app.post("/api/projects/{pid}/approve")
+async def approve_project(pid:str, payload:projects.Approval):
+    try:
+        return await projects.approve(batch_service,pid,payload)
+    except ValidationError:
+        raise HTTPException(422,"Check the selected key, types and output field count.") from None
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from None
+
+
+@app.post("/api/projects/{pid}/start",status_code=201)
+async def start_project(pid:str, payload:projects.Launch):
+    try:
+        return await projects.launch(batch_service,pid,payload)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from None
+
+
+@app.post("/api/batches/{batch_id}/pause")
+async def pause_batch(batch_id:str):
+    await batch_service.pause(batch_id)
+    return {"status":"paused"}
 
 
 @app.post("/api/guidelines/interpret")
@@ -398,17 +510,21 @@ async def uploaded_checksums(batch_id: str):
 
 
 @app.post("/api/batches/{batch_id}/uploads", status_code=202)
-async def add_batch_upload(batch_id: str, file: UploadFile = File(...)):
+async def add_batch_upload(batch_id: str, file: UploadFile = File(...), sha256:str|None=Form(None)):
     try:
-        return await batch_service.add_upload(batch_id, file)
+        return await batch_service.add_upload(batch_id, file, sha256)
     except ValueError as e:
         raise HTTPException(422, str(e)) from None
 
 
 @app.post("/api/batches/{batch_id}/resume")
-async def resume_batch(batch_id: str):
+async def resume_batch(batch_id: str, budget:int|None=None, free_usage_confirmed:bool=False):
+    if budget is not None and not free_usage_confirmed:
+        raise HTTPException(403,"Reconfirm free usage before raising the request cap.")
+    if budget is not None and not 1<=budget<=10000:
+        raise HTTPException(422,"Enter a request budget from 1 to 10000.")
     try:
-        return await batch_service.resume_batch(batch_id)
+        return await batch_service.resume_batch(batch_id,budget)
     except KeyError as e:
         raise HTTPException(404, str(e)) from None
 
@@ -548,6 +664,43 @@ async def resume_provider():
     if not any(p["enabled"] and p["credential_configured"] for p in provider.model_catalog() if p["provider"]!="nvidia-parse"):
         raise HTTPException(503,"Enable and configure an approved provider before resuming processing.")
     return await batch_service.resume_provider()
+
+
+class VisionCheck(BaseModel):
+    model: str
+    free_synthetic_request_authorized: bool
+
+
+@app.post("/api/provider/verify-vision")
+async def verify_vision(payload:VisionCheck):
+    if not payload.free_synthetic_request_authorized:
+        raise HTTPException(403,"Confirm authorization for one free synthetic request.")
+    fixture = Path(__file__).resolve().parents[1]/"tests"/"fixtures"
+    expected = json.loads((fixture/"synthetic_multilingual_expected.json").read_text(encoding="utf8"))["records"]
+    try:
+        key = provider.validate_vision(payload.model)
+    except ProviderError as exc:
+        raise HTTPException(422,str(exc)) from None
+    async with batch_service._db() as db:
+        rows = await db.execute_fetchall("SELECT until FROM cooldowns WHERE provider=? AND until>CAST(strftime('%s','now') AS INTEGER)",(key.split(":")[0],))
+        if rows:
+            raise HTTPException(429,"Provider is cooling down. Try again later.")
+    token = single_attempt.set(True)
+    try:
+        result = await _call(lambda: provider.test_image(key,(fixture/"synthetic_multilingual.png").read_bytes(),"image/png"))
+    finally:
+        single_attempt.reset(token)
+    try:
+        actual = json.loads(result["text"])["records"]
+        valid = [{field:row.get(field) for field in expected[0]} for row in actual] == expected
+    except (ValueError,TypeError,KeyError,AttributeError):
+        valid = False
+    item = {"model":key,"task":"vision","valid":valid,"http":200}
+    with (settings.storage_dir/"provider-checks.jsonl").open("a",encoding="utf8") as stream:
+        stream.write(json.dumps(item)+"\n")
+    provider.checks[(key,"vision")]=item
+    provider.model_checks[key]="vision passed" if valid else "synthetic values differed"
+    return {"model":key, "valid":valid}
 
 
 @app.post("/api/provider/test")

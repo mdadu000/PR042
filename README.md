@@ -1,6 +1,6 @@
 # Historical Document AI Lite
 
-Historical Document AI Lite is a local-first extraction pipeline. It interprets a client guideline once, lets the user review/correct the resulting generic extraction schema, accepts bulk scans, processes them asynchronously with a configured multimodal provider and streams an XLSX result. No domain or language is hardcoded.
+Use a saved project to extract scans into the exact columns of a reference workbook. Project setup runs locally. Cloud extraction requires authorization and a request budget. See [project recovery and offline verification](PROJECT_VERIFICATION.md) for the tested workflow and its limits.
 
 ## Requirements and setup
 
@@ -28,7 +28,7 @@ Start both local services in one PowerShell command (first run creates/installs 
 
 Open the dashboard URL printed by the script (port 5173, or 5174 if 5173 is already occupied). Stop both services with `.\stop.ps1`. Wait for running work to finish first. The startup script selects the first available API port from 8000 through 8010, configures the Vite proxy, and checks API health through the dashboard proxy. Logs are written under ignored `storage\logs`.
 
-The saved-guideline dashboard update is staged in `updates/saved-guidelines.patch` to avoid reloading an active session. The next clean launch with `.\start.ps1` uses Git for Windows to check and apply it once before launching Vite. It aborts on conflicting edits. Use the launcher once before switching to manual development.
+To restart after changing backend code, wait for running work to finish, run `.\stop.ps1` and then `.\start.ps1 -SkipInstall`. The launcher checks for a running instance. It no longer patches source files during startup.
 
 For manual development, start the backend in one PowerShell window:
 
@@ -46,7 +46,20 @@ npm.cmd run dev
 
 The frontend dev server is bound to loopback and proxies `/api` to the local FastAPI service. `npm.cmd` avoids PowerShell's script execution policy blocking `npm.ps1`.
 
-## Batch workflow
+## Project workflow
+
+1. Choose a saved version in **Project**. For a new project, provide a name, guidelines (XLSX, extraction JSON, TXT or Markdown), and a completed example or blank XLSX reference. Click **Compile locally**. If prompted, select the project specification and compile again. The second step reads the cached workbook. No cloud request is made at setup.
+2. Review the warnings, **Review all columns**, and resolve any ambiguous mappings. Column addresses disambiguate repeated labels. Select **Document classification** only for a column intended to hold the class name. When the guideline permits, select the continuation class, shared record key, and duplicate policy. Verify embedded examples in the original or in **View embedded examples**. The optional interpretation button sends one example and adjacent guideline text to the displayed provider after authorization. Review its suggestions and enter approved exceptions in **Additional approved instructions**. Select the review checkbox and **Approve project**.
+3. Use **Edit configuration** for a new approved version or **Replace project files** to recompile. The batch keeps its original version, reference checksum, approved rules and model list. Preserve the entire `storage` folder, including SQLite, originals and batches, across upgrades and moves. The current browser remembers the selected version.
+4. Add scans with **Browse files**, **Choose folder** or drag and drop. Enter the batch identifier if highlighted fields depend on a series. Leave **Classify each image** selected for mixed batches. A known single type narrows type-specific instructions. Set the maximum total provider requests including retries. The initial cap is ten. Confirm permission to send the scans and the availability of free usage on each chosen account before **Start extraction**. Billing cannot be inferred from an API key. Provider-side controls remain essential.
+5. Project extraction uses the first enabled model with a passing saved image check. Use **Approved vision models** to opt into additional fallback accounts. With no checks, use **Connection and settings** and **Verify a vision model with a synthetic scan** only if authorized. That action sends the bundled synthetic test image externally. A text connection test alone does not validate vision.
+6. Monitor processed pages, provider cooldowns, request count and issues. Pause, resume or cancel in **Current batch**. After a cap pause, increase the cap, reconfirm free usage and resume. After a provider pause, wait for cooldown or restore access before **Resume queue**. Successful files are retained. For an interrupted upload open the batch from history, select the same project version, series and model list, reselect the files and use **Resume upload**. In-flight requests can finish during a pause. A hard interruption after dispatch can consume budget even if no response is saved.
+7. Download **Completed Excel** or **Partial Excel** and review **Issues CSV** separately. Export is ordered by natural filename, page and record. A continuation can only supply complementary values to the immediately preceding record. Conflicts appear in review. File copies are identified by SHA-256, not by visual similarity.
+
+## Advanced guideline tools
+
+This separate compatibility workflow keeps access to earlier saved guideline-only schemas, PDFs and DOCX. Use **Project** for a reference-driven, budgeted batch. Advanced tools can make live interpretation requests and do not have the project request cap.
+
 
 1. In **Client instructions**, choose a completed interpretation from **Saved guidelines** or upload one new guideline file (PDF, DOCX, TXT, MD, JSON, or XLSX). Selecting saved rules uses local SQLite only. No file upload or model call is needed to select them. Text, tables and structured values are read locally. PDF guidelines use the text layer. For a scan without selectable text supply an OCR transcript or an XLSX containing examples. Select the relevant project when prompted.
 2. Check the filename, project and field list. Completed interpretations appear automatically, including those made before the picker was introduced. Partial section checkpoints cannot be used for extraction. Check any coverage warnings. **Save schema corrections** updates the reusable rules for future batches. Existing batches retain their own snapshots.
@@ -87,7 +100,7 @@ The local API also exposes `/api/provider/test` and consent-gated `/api/provider
 
 The database is `storage/app.sqlite3`; originals and rendered pages live under `storage/batches/<batch-id>/`. They are excluded from Git. Generated workbooks are streamed to the browser and are not retained as files. SQLite stores extraction records and token usage. Keep the workspace backed up if you want batch resumption after restart.
 
-## Large client guidelines
+## Large client guidelines in advanced tools
 
 Guidelines are capped at 500 MB, Excel templates at 100 MB. Guideline uploads are written in chunks to `storage/tmp_uploads`; a checksum-keyed original is preserved in `storage/guidelines/originals`. XLSX worksheets and shared strings are read with bounded XML parsing. ZIP expansion defaults to 4 GB, XML parts to 512 MB, text to 500,000 characters, and embedded examples to 250 unique images, 2,000 placements, 20 MB each and 500 MB total. Unsafe archive paths, encryption, duplicates, extreme compression ratios, malformed packages, oversized pixels and insufficient disk reserve are rejected. Adjust these limits in `.env` only when the machine has enough storage and memory.
 

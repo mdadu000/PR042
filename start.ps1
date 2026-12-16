@@ -7,6 +7,22 @@ $LogDir = Join-Path $ProjectRoot "storage\logs"
 $PidFile = Join-Path $RuntimeDir "processes.json"
 New-Item -ItemType Directory -Force -Path $RuntimeDir,$LogDir | Out-Null
 
+# Starting twice must never attach a second worker pool to the same queue.
+if (Test-Path -LiteralPath $PidFile) {
+    $Record = Get-Content -LiteralPath $PidFile -Raw | ConvertFrom-Json
+    if ($Record.project_root -eq $ProjectRoot -and $Record.frontend_port -and
+        (Get-Process -Id $Record.backend_pid -ErrorAction SilentlyContinue) -and
+        (Get-Process -Id $Record.frontend_pid -ErrorAction SilentlyContinue)) {
+        $ExistingUrl = "http://127.0.0.1:$($Record.frontend_port)"
+        try { $ExistingHealth = Invoke-RestMethod -Uri "$ExistingUrl/api/health" -TimeoutSec 4 }
+        catch { throw "Services are already running but did not respond. Check storage\logs before restarting." }
+        if ($ExistingHealth.status -eq "ok") {
+            Write-Output "Dashboard: $ExistingUrl"
+            exit 0
+        }
+    }
+}
+
 if (-not (Test-Path $PythonVenv)) {
     if ($SkipInstall) { throw "Python environment missing. Run py -3.12 -m venv .venv and install backend requirements first." }
     py -3.12 -m venv (Join-Path $ProjectRoot ".venv")
@@ -31,22 +47,6 @@ $Port5173 = Get-NetTCPConnection -State Listen -LocalPort 5173 -ErrorAction Sile
 $WebPort = if ($Port5173) { 5174 } else { 5173 }
 $ExistingWeb = Get-NetTCPConnection -State Listen -LocalPort $WebPort -ErrorAction SilentlyContinue
 if ($ExistingWeb) { throw "Ports 5173 and 5174 are already in use. Stop an existing frontend service before starting." }
-# Keep files watched by the running development server unchanged until a clean launch.
-# Apply only the dashboard patch and only if all three source files still match its context.
-$DashboardPatch = Join-Path $ProjectRoot "updates\saved-guidelines.patch"
-$DashboardSource = Join-Path $ProjectRoot "frontend\src\App.tsx"
-if ((Test-Path -LiteralPath $DashboardPatch) -and
-    -not (Select-String -LiteralPath $DashboardSource -Pattern "function loadGuideline(id:string)" -SimpleMatch -Quiet)) {
-    $Git = (Get-Command git.exe -ErrorAction Stop).Source
-    $PatchArguments = @("-C", $ProjectRoot, "apply", "--whitespace=error",
-        "--include=frontend/src/App.tsx", "--include=frontend/src/App.test.tsx", "--include=frontend/src/style.css")
-    & $Git @PatchArguments --check $DashboardPatch
-    if ($LASTEXITCODE -ne 0) { throw "The saved-guideline update conflicts with local dashboard edits. No changes were applied." }
-    & $Git @PatchArguments $DashboardPatch
-    if ($LASTEXITCODE -ne 0) { throw "Could not install the saved-guideline dashboard update." }
-    Write-Output "Saved guidelines are now available in Client instructions."
-}
-
 $Node = (Get-Command node.exe -ErrorAction Stop).Source
 $NodeMajor = [int](& $Node -p "process.versions.node.split('.')[0]")
 if ($NodeMajor -lt 20) { throw "Node.js 20 or newer is required (found major version $NodeMajor)." }

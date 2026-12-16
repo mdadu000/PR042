@@ -95,5 +95,6 @@ class ExtractionSpec(BaseModel):
                 return list[inner] | None
             return {"integer": int | None, "number": float | int | None, "boolean": bool | None}.get(kind, str | None)
         return create_model("ExtractedRecord", __config__=ConfigDict(extra="forbid"),
+            uncertain_fields=(list[str], Field(default_factory=list, alias="_uncertain")),
             evidence_excerpts=(list[str], Field(default_factory=list, alias="_evidence")),
             **{f"field_{i}": (annotation(field), Field(..., alias=field.name)) for i, field in enumerate(self.fields)})

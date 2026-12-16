@@ -1,0 +1,391 @@
+"""Local project scoping, legacy checkpoint recovery and reference-driven compilation."""
+import hashlib
+import json
+import re
+import tempfile
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from defusedxml import ElementTree as ET
+from openpyxl.utils import column_index_from_string, get_column_letter
+
+from .guidelines import inspect_xlsx_guideline, NS_MAIN
+from .schemas import ExtractionSpec
+
+VERSION = "reference-v1"
+CODE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,6}\d{0,4}[_-](?=[A-Za-z0-9]*\d)[A-Za-z0-9]{2,8})(?=_\(|[^\w]|$)", re.I)
+SERIES = re.compile(r"\(([\d_]+)\)")
+PLACEHOLDER = re.compile(r"Worksheet: .*?; row \d+: [A-Z]+\d+=\[stored locally as an exclusion-list value\]")
+
+
+def unique(items):
+    return list(dict.fromkeys(i for i in items if i))
+
+
+def norm(value):
+    return re.sub(r"[\W_\u200b]+", "", value.casefold())
+
+
+def chunks(sections):
+    """Keep byte-for-byte compatibility with sections-v3, including long rows."""
+    for section in sections:
+        current, chars = [], 0
+        for line in section.splitlines() or [section]:
+            while len(line) > 8000:
+                if current:
+                    yield "\n".join(current)
+                    current, chars = [], 0
+                yield line[:8000]
+                line = line[8000:]
+            if chars + len(line) + 1 > 8000 and current:
+                yield "\n".join(current)
+                current, chars = [], 0
+            chars += len(line) + int(bool(current))
+            current.append(line)
+        if current:
+            yield "\n".join(current)
+
+
+def split_text(text):
+    mid = len(text)//2
+    boundaries = [m.end() for m in re.finditer(r"\n|[.!?] +| ", text) if mid//2 < m.end() < mid+mid//2]
+    lines = [p for p in boundaries if text[p-1] == "\n"]
+    cut = min(lines or boundaries or [mid], key=lambda x: abs(x-mid))
+    return text[:cut], text[cut:]
+
+
+def text_key(text):
+    return hashlib.sha256(("text:" + text).encode()).hexdigest()
+
+
+def inspect_source(path, name, settings):
+    suffix = Path(name).suffix.lower()
+    if suffix in (".txt", ".md", ".json"):
+        text = path.read_text(encoding="utf-8-sig")
+        if len(text) > settings.max_guideline_text_chars:
+            raise ValueError("Guideline text exceeds the configured limit.")
+        spec = ExtractionSpec.model_validate_json(text).model_dump(exclude_none=True) if suffix == ".json" else None
+        if not text.strip():
+            raise ValueError("Empty guideline.")
+        blocks = {}
+        if not spec:
+            owner = None
+            for line in text.splitlines():
+                refs = CODE.findall(line) if re.match(r"^\s*#*\s*(?:project|specification)\b", line, re.I) else []
+                if len(refs)>1:
+                    raise ValueError("Separate project headings are required for a text guideline.")
+                if refs:
+                    owner = refs[0].upper()
+                    blocks.setdefault(owner, [])
+                elif owner:
+                    blocks[owner].append(line)
+        return {"text": text, "structured": spec, "projects": list(blocks), "blocks":blocks, "sections": [text]}
+    if suffix != ".xlsx":
+        raise ValueError("Select an XLSX, TXT, Markdown or extraction JSON guideline.")
+    with tempfile.TemporaryDirectory(dir=settings.storage_dir) as work:
+        inspection = inspect_xlsx_guideline(path, Path(work), settings)
+    # Read fill IDs for conditional keying rules, without loading embedded bitmaps into openpyxl.
+    yellow = []
+    with zipfile.ZipFile(path) as archive:
+        if "xl/styles.xml" in archive.namelist():
+            root = ET.fromstring(archive.read("xl/styles.xml"))
+            fills = root.find(NS_MAIN+"fills")
+            for n, xf in enumerate(root.findall(NS_MAIN+"cellXfs/"+NS_MAIN+"xf")):
+                idx = int(xf.get("fillId", "0"))
+                if fills is not None and idx < len(fills):
+                    fg = fills[idx].find(".//"+NS_MAIN+"fgColor")
+                    if fg is not None and (fg.get("rgb", "").upper().endswith("FFFF00") or fg.get("indexed") == "13"):
+                        yellow.append(str(n))
+    rows = inspection.cell_rows
+    projects, series = [], defaultdict(list)
+    for sheet, entries in rows.items():
+        for number, cells in entries:
+            for value, _, _ in cells.values():
+                if number > 8 and not re.search(r"project|specification|instructions", value, re.I):
+                    continue
+                for code in CODE.findall(value):
+                    if re.search(r"project|guideline|specification|instructions|series", value, re.I) or CODE.fullmatch(value):
+                        projects.append(code.upper())
+                        for group in SERIES.findall(value):
+                            series[code.upper()].extend(group.split("_"))
+        projects.extend(c.upper() for c in CODE.findall(sheet))
+    for code in series:
+        series[code] = unique(series[code])
+    return {"rows": rows, "sections": inspection.sections, "projects": unique(projects),
+            "series": series, "yellow": yellow, "formatting": inspection.formatting_notes,
+            "warnings": inspection.warnings + (inspection.unresolved_visuals or []),
+            "visuals": [{"sha256": v.checksum, **p} for v in inspection.visual_examples for p in v.placements],
+            "exclusions": inspection.exclusion_lists or []}
+
+
+def inspect_reference(wb):
+    """Keep positional column identities even for repeated or case-only names."""
+    sheets, columns, examples = [], [], []
+    for ws in wb.worksheets:
+        # Prefer a table or a row of labels over a merged title.
+        table = next(iter(ws.tables.values()), None)
+        candidates = list(ws.iter_rows(max_row=min(ws.max_row, 30)))
+        start = next((i for i, row in enumerate(candidates, 1) if any(c.value is not None for c in row)), 1)
+        if table:
+            from openpyxl.utils.cell import range_boundaries
+            start = range_boundaries(table.ref)[1]
+        elif sum(c.value is not None for c in candidates[start-1]) == 1:
+            start = next((i for i, row in enumerate(candidates, 1) if sum(c.data_type == 's' and c.value is not None for c in row) > 1), start)
+        headers = [str(c.value) if c.value is not None else "" for c in ws[start]]
+        named = [(n, h) for n, h in enumerate(headers, 1) if h.strip()]
+        if not named:
+            continue
+        entry = {"name": ws.title, "headers": headers, "header_row": start, "example_count": 0,
+                 "merged": [str(r) for r in ws.merged_cells.ranges], "tables": [t.ref for t in ws.tables.values()]}
+        sheets.append(entry)
+        items = []
+        for n, h in named:
+            sample = ws.cell(start+1, n)
+            col = {"sheet": ws.title, "index": n, "header": h, "address": f"{ws.title}!{get_column_letter(n)}",
+                   "format": sample.number_format, "style": sample.style_id, "types": [], "blanks": 0,
+                   "markers": [], "zero_padded": bool(re.fullmatch("00+", sample.number_format)),
+                   "group": re.sub(r"\s*\d+$", "", h).strip(), "repeated": headers.count(h)>1}
+            columns.append(col)
+            items.append(col)
+        seen = set()
+        for row in ws.iter_rows(min_row=start+1):
+            if not any(c.value is not None for c in row):
+                continue
+            entry["example_count"] += 1
+            example, kind = {}, ""
+            for col in items:
+                cell = row[col["index"]-1]
+                value = cell.value
+                if value is None:
+                    col["blanks"] += 1
+                    continue
+                if cell.data_type not in col["types"]:
+                    col["types"].append(cell.data_type)
+                val = str(value)
+                if val.casefold() in ("n/a", "unknown", "null", "-", "?", "blank"):
+                    col["markers"] = unique([*col["markers"], val])
+                if re.match(r"^0\d", val):
+                    col["zero_padded"] = True
+                if norm(col["header"]) in ("doctype", "documenttype", "eventtype") and not kind:
+                    kind = val
+                # Show the model shape, co-occurrence, casing and widths, never literal client evidence.
+                example[col["address"]] = "".join("9" if c.isdigit() else "X" if c.isupper() else "x"
+                                                   if c.isalpha() else c for c in val[:128])
+            if kind not in seen and len(seen) < 100:
+                examples.append({"kind": kind, "shape": example})
+                seen.add(kind)
+    if not columns:
+        raise ValueError("Reference workbook needs at least one header.")
+    if len(columns)>100:
+        raise ValueError("Reference contains over 100 populated columns. Select a workbook with at most 100 output fields. No columns were discarded.")
+    counts = Counter(c["header"] for c in columns)
+    for c in columns:
+        h = c["header"]
+        c["key"] = h if counts[h] == 1 and not h.startswith("_") else c["address"]+" "+h
+    return {"sheets": sheets, "columns": columns, "examples": examples}
+
+
+def scoped_rows(source, selected):
+    """Resolve per-column project headers and per-series sheets. Quarantine unknown ownership."""
+    codes = source["projects"]
+    series = source["series"]
+    scoped, isolated, warnings = {}, [], []
+    for sheet, entries in source["rows"].items():
+        explicit = [c for c in codes if c in sheet.upper()]
+        ids = set(re.findall(r"\d{4,}", sheet))
+        owners = explicit or [c for c in codes if ids.intersection(series.get(c, []))]
+        if len(codes) <= 1 or owners == [selected]:
+            scoped[sheet] = entries
+            isolated.append(sheet)
+            continue
+        if owners:
+            continue
+        anchors, labels = [], []
+        for row, cells in entries:
+            for col, (value, _, _) in cells.items():
+                idx = column_index_from_string(col)
+                if re.search(r"project\s*id\s*:?\s*$", value, re.I):
+                    labels.append((row, idx))
+                refs = [c for c in codes if c in [s.upper() for s in CODE.findall(value)]]
+                if len(refs) == 1 and (row <= 8 or re.search(r"project|specification|instructions", value, re.I)):
+                    anchors.append((row, idx, refs[0]))
+        # A repeated Project ID table sometimes omits one ID. Only infer by elimination, flag for approval.
+        if len(labels) == len(codes) and len({x for _, x in labels}) == len(labels):
+            identified = {x: code for n, x in labels for r, j, code in anchors if r == n and x <= j <= x+1}
+            missing = set(codes)-set(identified.values())
+            if len(missing) == 1 and len(identified) == len(labels)-1:
+                for _, x in labels:
+                    if x not in identified:
+                        identified[x] = next(iter(missing))
+                        warnings.append(f"Confirm {sheet} from column {get_column_letter(x)} belongs to {identified[x]}. Its project ID is blank.")
+            if len(identified) == len(codes):
+                anchors = [(1, x, code) for x, code in identified.items()]
+        if not anchors:
+            continue
+        kept = []
+        for row, cells in entries:
+            subset = {}
+            for col, cell in cells.items():
+                idx = column_index_from_string(col)
+                eligible = [(r, x, c) for r, x, c in anchors if r <= row and x <= idx]
+                if eligible and max(eligible)[2] == selected:
+                    subset[col] = cell
+            if subset:
+                kept.append((row, subset))
+        if kept:
+            scoped[sheet] = kept
+            if {code for _, _, code in anchors} == {selected} and anchors[0][0] == 1:
+                isolated.append(sheet)
+    return scoped, isolated, warnings
+
+
+def checkpoint_parts(source, saved, isolated):
+    """Only consume exact matching section content with unambiguous ownership."""
+    eligible = set(isolated)
+    indexed = {row[0]: row[1] for row in saved}
+    def lookup(part, depth=0):
+        key = text_key(part)
+        if key in indexed:
+            yield key, indexed[key]
+        elif depth < 2 and len(part) >= 800:
+            for half in split_text(part):
+                yield from lookup(half, depth+1)
+    for section in source["sections"]:
+        match = re.match(r"Worksheet: (.*?); row \d+:|Worksheet '(.+?)' contains", section)
+        if not match:
+            continue
+        sheet = match[1] or match[2]
+        clean = "\n".join(l for l in section.splitlines() if not PLACEHOLDER.fullmatch(l.strip()))
+        for part in chunks([clean] if clean else []):
+            for key, raw in lookup(part):
+                yield key, sheet, ExtractionSpec.model_validate_json(raw) if sheet in eligible else None
+
+
+def compile_guide(source, selected, saved):
+    defs, validations, classes, notes, refs = {}, {}, {}, [], []
+    rules, warnings, visuals, exclusions, highlights, prefixes = [], [], [], [], [], []
+    policies = {}
+    def define(label, description="", **attrs):
+        label = label.replace("\u200b", "").strip()
+        if label:
+            item = defs.setdefault(label, {"name": label})
+            if description:
+                item["description"] = description
+            item.update(attrs)
+    if "text" in source:
+        data = source["structured"] or {}
+        for field in data.get("fields", []):
+            defs[field["name"]] = field
+        rules = data.get("rules", []) if data else source.get("blocks",{}).get(selected,source["text"].splitlines())
+        if not rules and not defs:
+            raise ValueError("No instructions in this section.")
+        policies = {k: data[k] for k in ("language_policy", "missing_value", "adjacent_record_key",
+                                        "allow_empty_records", "dictionaries") if k in data}
+        for line in rules:
+            m = re.fullmatch(r"([^:]{1,70}):\s*(.+)", line)
+            if m and not data:
+                define(m[1], m[2])
+    else:
+        scoped, isolated, warnings = scoped_rows(source, selected)
+        warnings.extend(source["warnings"])
+        if not scoped:
+            raise ValueError("No sections could be safely assigned to this specification.")
+        for sheet, entries in scoped.items():
+            table, header, doc = "", [], ""
+            if entries and sheet in isolated:
+                first = next(iter(entries[0][1].values()))[0].strip()
+                if any(any(norm(v[0]) == "description" for v in cells.values()) for _, cells in entries[:5]):
+                    doc = first
+                    classes[doc] = {"sheet": sheet, "rules": [], "fields": [], "examples": []}
+            for row, cells in entries:
+                values = [v[0].strip() for v in cells.values() if v[0].strip()]
+                if not values:
+                    continue
+                label = values[0].replace("\u200b", "").strip()
+                if doc:
+                    info = classes[doc]
+                    if norm(label) == "description":
+                        info["description"] = " ".join(values[1:])
+                    elif norm(label) in ("fieldlabel", "fieldname"):
+                        table = "audit"
+                    elif "example" in label.casefold():
+                        table = "example"
+                    elif table == "audit":
+                        info["fields"].append(label)
+                    elif table == "example":
+                        if not any(e["worksheet"]==sheet for e in source["exclusions"]):
+                            info["examples"].append(values)
+                    elif len(values)>1 and all(len(v)<40 for v in values):
+                        info.setdefault("matrix", []).append(values)
+                    elif len(" ".join(values)) > 25:
+                        info["rules"].append(" ".join(values))
+                    continue
+                if norm(label) in ("fieldlabel", "field", "fieldname", "column", "header") and len(values)>1:
+                    header = list(cells)
+                    table = "validation" if norm(values[1]) == "fieldname" else "definitions"
+                    continue
+                if table and header[0] in cells and header[1] in cells:
+                    text = cells[header[1]][0].strip()
+                    if table == "validation":
+                        define(label, alias=text)
+                        validations[label] = {k: v[0] for k, v in cells.items()}
+                        if any(v[1] in source["yellow"] for v in cells.values()):
+                            highlights.append(label)
+                    else:
+                        define(label, text)
+                elif table and len(values)==1 and re.match(r"^[\d]+\.[\w.]+$", label):
+                    prefixes.append(label)
+                elif not any(c in " ".join(values).upper() for c in source["projects"]):
+                    if len(values) == 1 and table == "validation" and "highlight" in label.lower():
+                        notes.append(label)
+                    elif not table or len(" ".join(values))>25:
+                        rules.append(" ".join(values))
+        for key, sheet, result in checkpoint_parts(source, saved, isolated):
+            refs.append({"key": key, "sheet": sheet, "applied": result is not None})
+            if result is None:
+                continue
+            target = next((c for c in classes.values() if c["sheet"] == sheet), None)
+            if target:
+                target["rules"] = unique(target["rules"] + result.rules)
+                target["interpreted_fields"] = [f.model_dump(exclude_none=True) for f in result.fields] + target.get("interpreted_fields", [])
+            else:
+                rules.extend(result.rules)
+                for f in result.fields:
+                    defs.setdefault(f.name, f.model_dump(exclude_none=True))
+        for entry in source["exclusions"]:
+            if entry["worksheet"] not in isolated:
+                continue
+            padded = any(re.search(r"zero.?padded|ignore leading zero", s, re.I) for s in entry["values"])
+            exclusions.append({**entry, "leading_zero_policy":"strip" if padded else "exact",
+                               "values":[s for s in entry["values"] if len(s.split()) < 8]})
+        visuals = [{k:v for k,v in p.items() if k!="context"} for p in source["visuals"] if p["sheet"] in isolated]
+        if visuals:
+            warnings.append(f"{len(visuals)} embedded visual placements preserved. Check image-only instructions and arrows in the original.")
+        if highlights and notes:
+            warnings.append("Confirm conditional fields "+", ".join(highlights)+" and batch prefixes "+", ".join(prefixes)+".")
+        if len(source["projects"])>1:
+            warnings.append("Only scoped sections are active. Excluded or unassigned sheets: "+", ".join(k for k in source["rows"] if k not in scoped))
+        if not defs and not classes and not rules:
+            raise ValueError("No extraction instructions found in the selected project.")
+    return {"definitions": defs, "classification": classes, "validation": validations, "rules": unique(rules),
+            "warnings": unique(warnings), "placements": visuals, "checkpoints": refs, "exclusion_lists": exclusions,
+            "conditional_fields": highlights if notes else [], "prefixes": prefixes, "policies": policies}
+
+
+def suggest_columns(guide, reference):
+    definitions = guide["definitions"]
+    result = {}
+    for col in reference["columns"]:
+        h = col["header"]
+        hits = [k for k, d in definitions.items() if h in (k, d.get("alias"), d.get("output_column"))]
+        if not hits and not any(norm(h)==norm(other["header"]) and h!=other["header"] for other in reference["columns"]):
+            hits = [k for k, d in definitions.items() if any(norm(h)==norm(v) for v in (k, d.get("alias"), d.get("output_column")) if v)]
+        if norm(h) in ("imagename", "sourcefilename", "filename") and not hits:
+            choice = "@filename"
+        elif len(hits) == 1 and not col["repeated"]:
+            choice = hits[0]
+        else:
+            choice = ""
+        result[col["key"]] = choice
+    return result
