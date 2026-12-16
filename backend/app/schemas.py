@@ -14,6 +14,7 @@ class FieldSpec(BaseModel):
     missing_value: Any = None
     historical_spelling: str | None = None
     output_column: str | None = None
+    skip_output: bool = False
     items: "FieldSpec | None" = None
     properties: list["FieldSpec"] = Field(default_factory=list)
 
@@ -22,6 +23,9 @@ class ExtractionSpec(BaseModel):
     model_config = ConfigDict(extra="allow")
     fields: list[FieldSpec]
     rules: list[str] = Field(default_factory=list)
+    adjacent_record_key: str | None = None
+    dictionaries: dict[str, dict[str,str]] = Field(default_factory=dict)
+    allow_empty_records: bool = False
     multiple_records_per_image: bool = False
     nested_and_repeating: bool = False
     missing_value: Any = None
@@ -40,6 +44,11 @@ class ExtractionSpec(BaseModel):
                 if field.items and field.items.properties:
                     walk(field.items.properties, depth+1)
         walk(self.fields)
+        names={field.name for field in self.fields}
+        if self.adjacent_record_key and self.adjacent_record_key not in names:
+            raise ValueError("Choose an existing field for joining consecutive pages.")
+        if not self.dictionaries.keys() <= names:
+            raise ValueError("A dictionary refers to an unknown field.")
         return self
 
     def json_schema(self) -> dict[str, Any]:
@@ -78,12 +87,13 @@ class ExtractionSpec(BaseModel):
         def annotation(field: FieldSpec):
             kind = field.type.lower()
             if field.properties or kind == "object":
-                nested = create_model("NestedRecord", __config__=ConfigDict(extra="allow", populate_by_name=True),
+                nested = create_model("NestedRecord", __config__=ConfigDict(extra="forbid"),
                     **{f"field_{i}": (annotation(child), Field(..., alias=child.name)) for i, child in enumerate(field.properties)})
                 return nested | None
             if kind == "array":
-                inner = annotation(field.items) if field.items else Any
-                return list[inner]
+                inner = annotation(field.items) if field.items else str | None
+                return list[inner] | None
             return {"integer": int | None, "number": float | int | None, "boolean": bool | None}.get(kind, str | None)
-        return create_model("ExtractedRecord", __config__=ConfigDict(extra="allow", populate_by_name=True),
+        return create_model("ExtractedRecord", __config__=ConfigDict(extra="forbid"),
+            evidence_excerpts=(list[str], Field(default_factory=list, alias="_evidence")),
             **{f"field_{i}": (annotation(field), Field(..., alias=field.name)) for i, field in enumerate(self.fields)})

@@ -208,7 +208,7 @@ async def test_template_mapping_and_formatting_are_preserved_and_formula_text_is
     service=BatchService(settings,provider=object())
     template_path=settings.storage_dir/"client.xlsx"
     book=Workbook();cover=book.active;cover.title="Cover";cover["A1"]="Client cover"
-    ws=book.create_sheet("Data");ws.append(["ID","event_date"]);ws["A2"].fill=PatternFill("solid",fgColor="D9EAD3")
+    ws=book.create_sheet("Data");ws.append(["ID","event_date"]);ws.append(["sample","old date"]);ws.append(["example","old date"]);ws["A2"].fill=PatternFill("solid",fgColor="D9EAD3")
     book.save(template_path)
     spec=spec_json();spec["fields"][0]["output_column"]="Data!ID";spec_id="spec-template";batch_id="batch-template"
     async with aiosqlite.connect(settings.database_path) as db:
@@ -223,6 +223,8 @@ async def test_template_mapping_and_formatting_are_preserved_and_formula_text_is
     assert output.sheetnames[:2]==["Cover","Data"]
     assert output["Data"]["A2"].value=="'=2+2"
     assert output["Data"]["B2"].value=="14 mars 1890"
+    assert output["Data"]["A3"].value is None and output["Data"]["B3"].value is None
+    assert load_workbook(template_path)["Data"]["A3"].value=="example"
     assert output["Data"]["A2"].fill.fgColor.rgb.endswith("D9EAD3")
 
 
@@ -284,15 +286,15 @@ from app.main import guideline_jobs, guideline_selection_futures, guideline_job,
 async def test_guideline_poll_preserves_job_id_and_selection_resumes_existing_future():
     job_id='guideline-regression-abc123'
     future=asyncio.get_running_loop().create_future()
-    guideline_jobs[job_id]={'status':'awaiting_selection','stage':'awaiting_selection','percent':50,'project_ids':['P14_042','P14_036']}
+    guideline_jobs[job_id]={'status':'awaiting_selection','stage':'awaiting_selection','percent':50,'project_ids':['DEMO_042','DEMO_036']}
     guideline_selection_futures[job_id]=future
     try:
         polled=await guideline_job(job_id)
         assert polled['job_id']==job_id
         assert polled['percent']==50
-        response=await select_guideline_project(job_id,{'project_id':'P14_042'})
-        assert response=={'status':'processing','project_id':'P14_042'}
-        assert await future=='P14_042'
+        response=await select_guideline_project(job_id,{'project_id':'DEMO_042'})
+        assert response=={'status':'processing','project_id':'DEMO_042'}
+        assert await future=='DEMO_042'
         assert guideline_jobs[job_id]['status']=='processing'
     finally:
         guideline_selection_futures.pop(job_id,None)
@@ -301,15 +303,15 @@ async def test_guideline_poll_preserves_job_id_and_selection_resumes_existing_fu
 @pytest.mark.asyncio
 async def test_guideline_project_selection_rejects_unknown_job_or_project():
     with pytest.raises(HTTPException) as missing:
-        await select_guideline_project('undefined',{'project_id':'P14_042'})
+        await select_guideline_project('undefined',{'project_id':'DEMO_042'})
     assert missing.value.status_code==422
     job_id='guideline-regression-invalid-project'
     future=asyncio.get_running_loop().create_future()
-    guideline_jobs[job_id]={'status':'awaiting_selection','project_ids':['P14_042']}
+    guideline_jobs[job_id]={'status':'awaiting_selection','project_ids':['DEMO_042']}
     guideline_selection_futures[job_id]=future
     try:
         with pytest.raises(HTTPException) as invalid:
-            await select_guideline_project(job_id,{'project_id':'P14_036'})
+            await select_guideline_project(job_id,{'project_id':'DEMO_036'})
         assert invalid.value.status_code==422
     finally:
         guideline_selection_futures.pop(job_id,None)

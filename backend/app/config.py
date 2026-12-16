@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     groq_requests_per_minute: int = 5
     ai_provider: str = "auto"
     ai_primary_model: str = ""
+    ai_fallback_model: str = ""
+    gemini_max_concurrency: int = Field(default=2, ge=1, le=10)
+    groq_max_concurrency: int = Field(default=2, ge=1, le=10)
+    gemini_max_tokens: int = Field(default=8192, ge=256)
+    groq_max_tokens: int = Field(default=8192, ge=256)
     ai_provider_order: str = "nvidia,gemini,groq"
     request_timeout_seconds: float = 90
     max_concurrency: int = 3

@@ -21,11 +21,13 @@ from pydantic import ValidationError
 from .config import Settings
 from .provider import NVIDIAProvider, ProviderError
 from .schemas import ExtractionSpec
+from .saved_guidelines import snapshot
 from .guidelines import inspect_xlsx_guideline
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS guideline_cache (id TEXT PRIMARY KEY, checksum TEXT UNIQUE, spec_json TEXT NOT NULL, source_name TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS guideline_sections (checksum TEXT NOT NULL, section_key TEXT NOT NULL, kind TEXT NOT NULL, source_ref TEXT, result_json TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(checksum,section_key));
+CREATE TABLE IF NOT EXISTS batch_specs (batch_id TEXT PRIMARY KEY, spec_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runtime_flags (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS app_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, spec_id TEXT NOT NULL, template_path TEXT, template_json TEXT, status TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0, external_authorized INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -37,34 +39,103 @@ CREATE UNIQUE INDEX IF NOT EXISTS documents_checksum_per_batch ON documents(batc
 """
 
 _PROJECT_CODE = re.compile(r"\b(?=[A-Z0-9_-]{4,40}\b)(?=[A-Z0-9_-]*\d)[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+){1,4}\b",re.I)
-_PROJECT_CUE=re.compile(r"project|projet|proyecto|specification|spec\b|series|s?rie|serie|programme|referential|r?f?rentiel|referentiel|project code",re.I)
+_PROJECT_CUE = re.compile(r"\b(?:project|projet|proyecto|specification|spec|series|série|serie|programme|référentiel|referentiel)\b", re.I)
 
 
 def _project_codes(text: str, known: set[str] | None=None) -> list[str]:
-    result=set()
-    for match in _PROJECT_CODE.findall(text):
-        code=match.upper();prefix=re.split(r"[_-]",code)[0]
-        if len(prefix)>6 or re.fullmatch(r"[A-Z]\d{5,}",prefix): continue
-        if known is None or code in known: result.add(code)
-    return sorted(result)
+    if known is not None:
+        # Only standalone codes scope instructions. Filenames and compound archive IDs
+        # frequently contain project numbers from a different edition as examples.
+        return sorted(code for code in known if re.search(r"(?<![\w-])"+re.escape(code)+r"(?![\w-])", text, re.I))
+    return sorted({match.upper() for match in _PROJECT_CODE.findall(text)
+                   if re.fullmatch(r"[A-Z]{1,6}\d{0,4}[_-][A-Z0-9]{2,8}", match, re.I)})
 
 
 def _discover_project_specs(sections: list[str], filename: str) -> list[str]:
-    counts={};sheets={};cued=set()
-    filename_codes=set(_project_codes(filename))
+    discovered = set(_project_codes(Path(filename).stem))
+    families = {re.split(r"[_-]", code)[0] for code in discovered}
     for section in sections:
         for line in section.splitlines():
-            codes=_project_codes(line)
-            sheet_match=re.match(r"Worksheet: (.*?); row \d+:",line)
-            sheet=sheet_match.group(1) if sheet_match else ""
-            for code in codes:
-                counts[code]=counts.get(code,0)+1;sheets.setdefault(code,set()).add(sheet)
-                match=re.search(re.escape(code),line,re.I)
-                context=line[max(0,match.start()-32):min(len(line),match.end()+32)] if match else ""
-                if _PROJECT_CUE.search(context):cued.add(code)
-    discovered={code for code in counts if code in filename_codes or code in cued}
-    discovered.update(filename_codes)
+            for code in _project_codes(line):
+                prefix = re.split(r"[_-]", code)[0]
+                start = line.upper().find(code)
+                if prefix in families or _PROJECT_CUE.search(line[max(0,start-38):start+len(code)+24]):
+                    discovered.add(code)
     return sorted(discovered)
+
+
+def suggest_mappings(fields, template):
+    """Case-sensitive exact matches win. Only use a normalized match if unique."""
+    columns = [(sheet["name"], h) for sheet in template["sheets"] for h in sheet["headers"] if h]
+    suggestions = []
+    used = set()
+    for field in fields:
+        name = field["name"]
+        target = None
+        if field.get("skip_output"):
+            suggestions.append({"field":name,"column":None})
+            continue
+        for key in dict.fromkeys([field.get("output_column"), name]):
+            if not key:
+                continue
+            exact = [(s,h) for s,h in columns if key in (h, f"{s}!{h}")]
+            matches = exact or [(s,h) for s,h in columns
+                                if key.casefold().replace(" ", "_")==h.casefold().replace(" ", "_")]
+            if len(matches)==1:
+                sheet, header = matches[0]
+                target = f"{sheet}!{header}"
+                break
+        if target in used:
+            target = None
+        used.add(target)
+        suggestions.append({"field":name,"column":target})
+    return suggestions
+
+
+def _excel_value(value):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+class GuidelineResponseError(ValueError):
+    """A section can be requested again without discarding other valid sections."""
+
+
+def _parse_guideline_response(result: dict[str, Any], section: str) -> ExtractionSpec:
+    reason = str(result.get("finish_reason") or "").lower()
+    if reason in ("length", "max_tokens"):
+        # Even syntactically complete output may omit rules if generation was cut short.
+        raise GuidelineResponseError(f"The model reached its output limit on {section}.")
+    if reason and reason != "stop":
+        raise ProviderError(f"The provider stopped generation for {section}.")
+
+    content = result.get("text")
+    text = content.strip() if isinstance(content, str) else ""
+    if text.startswith("<think>"):
+        text = text.partition("</think>")[2].strip()
+    fenced = re.fullmatch(r"```(?:json)?(.*)```", text, flags=re.IGNORECASE | re.DOTALL)
+    if fenced:
+        text = fenced.group(1).strip()
+    if not text:
+        raise GuidelineResponseError(f"The model returned no answer for {section}.")
+    try:
+        return ExtractionSpec.model_validate_json(text)
+    except ValidationError as exc:
+        # Validation errors include input values. Never expose them to the UI or logs.
+        error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        if error["type"] == "json_invalid":
+            # Repair only a trailing delimiter outside a quoted string. Never close
+            # truncated objects, infer values, or extract fragments from prose.
+            repaired = re.sub(r'("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])',
+                              lambda m: m.group(1) or "", text)
+            if repaired != text:
+                try:
+                    return ExtractionSpec.model_validate_json(repaired)
+                except ValidationError:
+                    pass
+            raise GuidelineResponseError(f"The model returned invalid JSON for {section}.") from None
+        raise GuidelineResponseError(f"The model response for {section} did not match the extraction schema.") from None
 
 
 class BatchService:
@@ -95,6 +166,7 @@ class BatchService:
             if "latency_ms" not in usage_cols:
                 await db.execute("ALTER TABLE usage ADD COLUMN latency_ms INTEGER")
             await db.executescript(SCHEMA_SQL)
+            await db.execute("INSERT OR IGNORE INTO batch_specs SELECT b.id,g.spec_json FROM batches b JOIN guideline_cache g ON g.id=b.spec_id")
             await db.execute("DROP INDEX IF EXISTS documents_checksum_global")
             async with db.execute("PRAGMA table_info(batches)") as cur:
                 cols = {r[1] for r in await cur.fetchall()}
@@ -114,6 +186,8 @@ class BatchService:
             if saved_settings.get("primary_model") == "auto":
                 saved_settings["primary_model"] = self.settings.nvidia_primary_model
                 await db.execute("UPDATE app_settings SET value=? WHERE name='primary_model'",(self.settings.nvidia_primary_model,))
+            if "primary_provider" in saved_settings and "ai_provider" not in saved_settings:
+                saved_settings["ai_provider"]=saved_settings["primary_provider"]
             selected=saved_settings.get("ai_primary_model","")
             if selected.endswith(":auto"):
                 selected_provider=selected.split(":",1)[0]
@@ -123,7 +197,7 @@ class BatchService:
                     await db.execute("UPDATE app_settings SET value=? WHERE name='ai_primary_model'",(saved_settings["ai_primary_model"],))
             async with db.execute("SELECT value FROM runtime_flags WHERE name='provider_paused'") as cur:
                 paused = await cur.fetchone()
-            for name in ("primary_model","fallback_model","ai_primary_model","ai_provider","max_concurrency","requests_per_minute","enable_fallback_model","processing_mode"):
+            for name in ("primary_model","fallback_model","ai_fallback_model","ai_primary_model","ai_provider","max_concurrency","requests_per_minute","enable_fallback_model","processing_mode"):
                 if name not in saved_settings: continue
                 value=saved_settings[name]
                 if name in ("max_concurrency","requests_per_minute"): value=int(value)
@@ -131,6 +205,7 @@ class BatchService:
                 if name=="primary_model": self.settings.nvidia_primary_model=value
                 elif name=="fallback_model": self.settings.nvidia_fallback_model=value
                 elif name=="ai_primary_model": self.settings.ai_primary_model=value
+                elif name=="ai_fallback_model": self.settings.ai_fallback_model=value
                 elif name=="ai_provider": self.settings.ai_provider=value
                 elif name=="max_concurrency": self.settings.max_concurrency=value
                 elif name=="requests_per_minute": self.settings.requests_per_minute=value
@@ -139,9 +214,9 @@ class BatchService:
                 self.provider.update_concurrency(self.settings.max_concurrency)
             elif hasattr(self.provider,"_semaphore"):
                 self.provider._semaphore=asyncio.Semaphore(max(1,self.settings.max_concurrency))
-            self.settings.gemini_requests_per_minute=self.settings.requests_per_minute
-            self.settings.groq_requests_per_minute=self.settings.requests_per_minute
+
             await db.commit()
+            await db.execute("UPDATE documents SET status='cancelled' WHERE status IN ('processing','queued') AND batch_id IN (SELECT id FROM batches WHERE status='cancelled')")
             async with db.execute("SELECT d.id FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.status IN ('queued','processing') AND b.status!='cancelled' ORDER BY d.batch_id,d.position") as cur:
                 queued = [row[0] for row in await cur.fetchall()]
             await db.execute("UPDATE documents SET status='queued' WHERE status='processing' AND batch_id IN (SELECT id FROM batches WHERE status!='cancelled')")
@@ -162,6 +237,7 @@ class BatchService:
         if self.workers:
             await asyncio.gather(*self.workers, return_exceptions=True)
         async with self._db() as db:
+            await db.execute("UPDATE documents SET status='cancelled' WHERE status='processing' AND batch_id IN (SELECT id FROM batches WHERE status='cancelled')")
             await db.execute("UPDATE documents SET status='queued' WHERE status='processing'")
             await db.commit()
 
@@ -183,6 +259,24 @@ class BatchService:
             await db.execute("INSERT INTO usage(model,prompt_tokens,completion_tokens,provider,latency_ms) VALUES(?,?,?,?,?)",
                 (result.get("model"),usage.get("prompt_tokens"),usage.get("completion_tokens"),result.get("provider"),result.get("latency_ms")))
             await db.commit()
+
+    async def _interpret_section(self, model: str, text: str, images: list[tuple[bytes, str]] | None,
+                                 section: str) -> ExtractionSpec:
+        result = await self.provider.interpret_guidelines(model, text, images)
+        await self._record_usage(result)
+        try:
+            return _parse_guideline_response(result, section)
+        except GuidelineResponseError:
+            if self.settings.max_retries <= 0:
+                raise
+        # Retry only the original input once. Never send back a malformed model reply.
+        try:
+            result = await self.provider.interpret_guidelines(model, text, images, compact=True)
+            await self._record_usage(result)
+            return _parse_guideline_response(result, section)
+        except (GuidelineResponseError, ProviderError) as exc:
+            exc.attempts = getattr(exc, "attempts", 1) + 1
+            raise
 
     async def interpret_guidelines(self, raw: bytes, filename: str) -> tuple[str, dict[str, Any], bool]:
         checksum = hashlib.sha256(raw).hexdigest()
@@ -232,12 +326,7 @@ class BatchService:
         if not text.strip() and not images:
             raise ValueError("No guideline text or readable scanned pages were found.")
         selected_model=self.provider.primary_model() if hasattr(self.provider,"primary_model") else self.settings.nvidia_primary_model
-        response = await self.provider.interpret_guidelines(selected_model, text[:100000], images)
-        await self._record_usage(response)
-        try:
-            spec = ExtractionSpec.model_validate_json(response["text"])
-        except (ValidationError, ValueError, TypeError):
-            raise ValueError("The model returned an invalid guideline specification.") from None
+        spec = await self._interpret_section(selected_model, text[:100000], images, "the guideline")
         if not spec.fields:
             raise ValueError("The guideline did not define any extraction fields.")
         spec_json = spec.model_dump(mode="json", exclude_none=True)
@@ -256,12 +345,10 @@ class BatchService:
         digest=hashlib.sha256()
         with path.open("rb") as source:
             while chunk:=source.read(1024*1024): digest.update(chunk)
-        checksum=hashlib.sha256((self.settings.guideline_interpretation_version+":"+digest.hexdigest()).encode()).hexdigest()
-        async with self._db() as db:
-            async with db.execute("SELECT id,spec_json FROM guideline_cache WHERE checksum=?",(checksum,)) as cur: cached=await cur.fetchone()
-        if cached:
-            if progress: await progress("ready",100,"Loaded cached guideline interpretation.")
-            return cached[0],json.loads(cached[1]),True
+        selected_project = None
+        model = self.provider.primary_model() if hasattr(self.provider,"primary_model") else self.settings.nvidia_primary_model
+        text_model = self.provider.primary_text_model() if hasattr(self.provider,"primary_text_model") else model
+        references={}
         original_dir=self.settings.storage_dir/"guidelines"/"originals"
         original_dir.mkdir(parents=True,exist_ok=True)
         original=original_dir/f"{digest.hexdigest()}-{Path(filename).name}"
@@ -312,9 +399,11 @@ class BatchService:
                             sheet_match=re.match(r"Worksheet: (.*?); row \d+:",line)
                             sheet=sheet_match.group(1) if sheet_match else ""
                             if len(found)>1:
-                                unresolved_project_sections.append(line[:300]);excluded_project_sections+=1;continue
-                            if found: last_project_by_sheet[sheet]=found[0]
+                                unresolved_project_sections.append(f"Conflicting project references at {sheet_match.group(0) if sheet_match else 'an unscoped row'}");excluded_project_sections+=1;continue
+                            if found and sheet and _PROJECT_CUE.search(line): last_project_by_sheet[sheet]=found[0]
                             owner=found[0] if found else last_project_by_sheet.get(sheet)
+                            if found and not _PROJECT_CUE.search(line):
+                                unresolved_project_sections.append(f"Check standalone project reference on {sheet or 'an unscoped row'}.")
                             if owner is None or owner==selected_project: kept.append(line)
                             else: excluded_project_sections+=1
                         if kept: filtered_sections.append("\n".join(kept))
@@ -333,7 +422,7 @@ class BatchService:
                         else:
                             coverage["images_excluded"].append({"media":visual.filename,"reason":f"Belongs to a different project than {selected_project}"})
                     images=filtered_images
-                else: project_ids=[];selected_project=None;unresolved_project_sections=[];excluded_project_sections=0
+                elif project_ids: selected_project=project_ids[0]
                 if project_ids:
                     metadata["project_specifications"]=project_ids
                     metadata["selected_project_specification"]=selected_project
@@ -364,6 +453,24 @@ class BatchService:
                         return [page.get_text() for page in pdf]
                 sections=await asyncio.to_thread(read_pdf)
             else: raise ValueError("Guideline must be PDF, DOCX, TXT, MD, JSON, or XLSX.")
+            identity = ["sections-v3", self.settings.guideline_interpretation_version, digest.hexdigest(),
+                        suffix, selected_project, text_model, model, self.settings.max_completion_tokens,
+                        self.settings.gemini_max_tokens if model.startswith("gemini:") else None,
+                        self.settings.groq_max_tokens if model.startswith("groq:") else None]
+            checksum=hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            async with self._db() as db:
+                async with db.execute("SELECT id,spec_json FROM guideline_cache WHERE checksum=?",(checksum,)) as cur:
+                    cached=await cur.fetchone()
+            if cached:
+                if progress: await progress("ready",100,"Loaded compatible guideline interpretation.")
+                return cached[0],json.loads(cached[1]),True
+            metadata.update(source_sha256=digest.hexdigest(), text_model=text_model, vision_model=model)
+            if suffix==".xlsx":
+                # Local list entries carry no instruction. Keep their summary and any neighbouring cells.
+                placeholder = re.compile(r"Worksheet: .*?; row \d+: [A-Z]+\d+=\[stored locally as an exclusion-list value\]")
+                sections=["\n".join(line for line in section.splitlines() if not placeholder.fullmatch(line.strip()))
+                          for section in sections]
+            sections=[section for section in sections if section.strip()]
             total=sum(len(part) for part in sections)
             if total>self.settings.max_guideline_text_chars:
                 raise ValueError("Guideline text exceeds the configured character limit; split the guideline. No content was discarded.")
@@ -378,38 +485,78 @@ class BatchService:
                     while len(line)>8000:
                         if current: chunks.append("\n".join(current)); current=[]; chars=0
                         chunks.append(line[:8000]); line=line[8000:]
-                    if chars+len(line)>8000 and current:
+                    if chars+len(line)+1>8000 and current:
                         chunks.append("\n".join(current)); current=[]; chars=0
-                    current.append(line); chars+=len(line)
+                    chars+=len(line)+int(bool(current)); current.append(line)
                 if current: chunks.append("\n".join(current))
-            if not chunks and images: chunks=["Interpret the visual examples as client extraction instructions, preserving visible requirements."]
+
             partial_specs=[]
-            model=self.provider.primary_model() if hasattr(self.provider,"primary_model") else self.settings.nvidia_primary_model
-            text_model=self.provider.primary_text_model() if hasattr(self.provider,"primary_text_model") else model
+            completed_text=completed_visuals=0
+            splits=set()
+            async with self._db() as db:
+                await db.execute("CREATE TABLE IF NOT EXISTS guideline_splits (checksum TEXT, part TEXT, PRIMARY KEY(checksum,part))")
+                splits.update(row[0] for row in await db.execute_fetchall("SELECT part FROM guideline_splits WHERE checksum=?", (checksum,)))
+            def track_failure(exc, kind, ref, model_id):
+                exc.section = f"{kind} section {ref}"
+                exc.model = model_id
+                exc.attempts = getattr(exc, "attempts", 1)
+                return exc
             async def interpret_cached(section_key,kind,source_ref,text,image_data=None,model_override=None):
                 async with self._db() as db:
                     async with db.execute("SELECT result_json FROM guideline_sections WHERE checksum=? AND section_key=?",(checksum,section_key)) as cur: row=await cur.fetchone()
                 if row: return ExtractionSpec.model_validate_json(row[0]),True
-                result=await self.provider.interpret_guidelines(model_override or model,text,image_data)
-                await self._record_usage(result)
-                try: spec=ExtractionSpec.model_validate_json(result["text"])
-                except (ValidationError,ValueError,TypeError): raise ValueError(f"The model returned an invalid specification for {kind} section {source_ref}.") from None
+                try:
+                    spec=await self._interpret_section(model_override or model, text, image_data, f"{kind} section {source_ref}")
+                except (GuidelineResponseError, ProviderError) as exc:
+                    track_failure(exc, kind, source_ref, model_override or model)
+                    raise
                 payload=spec.model_dump_json(exclude_none=True)
                 async with self._db() as db:
                     await db.execute("INSERT OR IGNORE INTO guideline_sections(checksum,section_key,kind,source_ref,result_json) VALUES(?,?,?,?,?)",(checksum,section_key,kind,source_ref,payload));await db.commit()
                 return spec,False
-            completed_text=0; interpreted_sheets=set()
+            async def text_parts(text, ref, depth=0):
+                key=hashlib.sha256(("text:"+text).encode()).hexdigest()
+                rows=re.findall(r"Worksheet: (.*?); row (\d+):", text)
+                if key not in splits:
+                    try:
+                        spec, cached=await interpret_cached(key,"text",ref,text,model_override=text_model)
+                        references[ref]={"key":key, "rows":list(dict.fromkeys(f"{s}!{n}" for s,n in rows)),
+                                         "fields":[f.name for f in spec.fields]}
+                        return [spec], cached
+                    except (GuidelineResponseError,ProviderError) as exc:
+                        size_error=isinstance(exc,GuidelineResponseError) or exc.status_code==413
+                        if not size_error or depth>=2 or len(text)<800 or self.settings.max_retries<=0:
+                            raise
+                        # Checkpoint the decision as well as the halves for quota recovery.
+                        async with self._db() as db:
+                            await db.execute("INSERT OR IGNORE INTO guideline_splits VALUES(?,?)",(checksum,key))
+                            await db.commit()
+                        splits.add(key)
+                mid=len(text)//2
+                boundaries=[m.end() for m in re.finditer(r"\n|[.!?] +| ",text) if mid//2<m.end()<mid+mid//2]
+                lines=[pos for pos in boundaries if text[pos-1]=="\n"]
+                cut=min(lines or boundaries or [mid],key=lambda x:abs(x-mid))
+                if progress:
+                    await progress("extracting",70+int(12*completed_text/len(chunks)),
+                                   f"Retrying text section {ref} in smaller parts. {completed_text} sections complete.")
+                a, ac=await text_parts(text[:cut],ref+".1",depth+1)
+                b, bc=await text_parts(text[cut:],ref+".2",depth+1)
+                return a+b, ac and bc
+
+            interpreted_sheets=set()
             for index,text in enumerate(chunks):
-                key=hashlib.sha256(("text:"+text).encode("utf-8")).hexdigest()
-                spec,was_cached=await interpret_cached(key,"text",f"section {index+1}",text,model_override=text_model)
-                partial_specs.append(spec);completed_text+=1
+                if progress:
+                    await progress("extracting", 70 + int(12*index/len(chunks)),
+                                   f"Interpreting text section {index+1} of {len(chunks)} with {text_model}.")
+                parts,was_cached=await text_parts(text,str(index+1))
+                partial_specs.extend(parts)
+                completed_text+=1
                 if "coverage" in metadata:
-                    interpreted_sheets.update(sheet for sheet in metadata["worksheets_with_text"] if f"Worksheet: {sheet};" in text)
+                    interpreted_sheets.update(sheet for sheet in metadata["coverage"]["worksheets_with_text"] if f"Worksheet: {sheet};" in text)
                     metadata["coverage"]["worksheets_interpreted"]=len(interpreted_sheets)
                 if progress: await progress("extracting",70+int(12*completed_text/max(1,len(chunks))),f"Text sections completed: {completed_text}/{len(chunks)}; {('reused cached' if was_cached else 'saved')} section result.")
             if images and progress: await progress("visual_interpretation",82,f"Analyzing {len(images)} unique embedded image(s) across {inspection.visual_placements} placements using one configured vision model.")
             vision_sem=asyncio.Semaphore(self.settings.guideline_vision_concurrency)
-            completed_visuals=0
             visual_queue=list(reversed(list(enumerate(images))))
             visual_specs=[None]*len(images);visual_failures=[]
             async def visual_worker(queue):
@@ -425,8 +572,10 @@ class BatchService:
                     try:
                         async with vision_sem:
                             raw=await asyncio.to_thread(visual.path.read_bytes)
-                            spec,was_cached=await interpret_cached(key,"visual",visual.filename,context,[(raw,visual.mime)])
+                            spec,was_cached=await interpret_cached(key,"visual",str(visual_index+1),context,[(raw,visual.mime)])
                         visual_specs[visual_index]=spec
+                        references["visual "+str(visual_index+1)]={"key":key,
+                            "rows":[f"{p['sheet']}!{p['row']}" for p in placements],"fields":[f.name for f in spec.fields]}
                     except Exception as exc:
                         visual_failures.append(exc);return
                     completed_visuals+=1
@@ -438,30 +587,42 @@ class BatchService:
             partial_specs.extend(spec for spec in visual_specs if spec is not None)
             if progress: await progress("consolidating",96,"Consolidating interpreted sections and checking for conflicts.")
             fields={}; rules=[]; conflicts=[]; multiple=False; nested=False; missing=None; languages=[]
+            variants={}
             for spec in partial_specs:
                 multiple=multiple or spec.multiple_records_per_image; nested=nested or spec.nested_and_repeating
                 if spec.missing_value is not None and missing is not None and spec.missing_value!=missing: conflicts.append("Conflicting missing-value rules were found across guideline sections.")
                 elif spec.missing_value is not None: missing=spec.missing_value
                 if spec.language_policy and spec.language_policy not in languages: languages.append(spec.language_policy)
                 for field in spec.fields:
-                    key=field.name.casefold().strip()
+                    key=field.name
                     if key in fields and fields[key].model_dump(exclude_none=True)!=field.model_dump(exclude_none=True):
                         conflicts.append(f"Field '{field.name}' has differing definitions in separate sections.")
                         old=fields[key]
+                        versions=variants.setdefault(key,[old.model_dump(exclude_none=True)])
+                        candidate=field.model_dump(exclude_none=True)
+                        if candidate not in versions:
+                            versions.append(candidate)
                         if field.description and field.description not in (old.description or ""):
                             old.description=(old.description+"; "+field.description) if old.description else field.description
                         old.required=old.required or field.required
                     else: fields[key]=field
                 rules.extend(rule for rule in spec.rules if rule not in rules)
             if not fields: raise ValueError("The guideline did not define any extraction fields.")
+            if len(fields)>100:
+                raise ValueError(f"Consolidation found {len(fields)} distinct extraction fields. Review the project selection and field definitions. The schema limit is 100.")
             merged=ExtractionSpec(fields=list(fields.values()),rules=rules,multiple_records_per_image=multiple,
-                                  nested_and_repeating=nested,missing_value=missing,
-                                  language_policy="; ".join(languages) or None)
+                                  nested_and_repeating=nested,missing_value=missing)
+            if languages:
+                merged.language_policy="; ".join(languages)
             spec_json=merged.model_dump(mode="json",exclude_none=True)
+            if variants: spec_json["field_variants"]=variants
+            if conflicts:
+                spec_json["missing_value_variants"]=[spec.missing_value for spec in partial_specs if spec.missing_value is not None]
             coverage=metadata.setdefault("coverage",{})
-            coverage["conflicts"]=list(dict.fromkeys(conflicts))
+            coverage.update(text_sections_completed=completed_text, adaptive_splits=len(splits),
+                            source_sections=references, conflicts=list(dict.fromkeys(conflicts)))
             excluded_unique=len({item.get("media") for item in coverage.get("images_excluded",[])})
-            coverage["complete"]=not conflicts and not coverage.get("unresolved_visuals") and not coverage.get("unresolved_project_sections") and coverage.get("images_analyzed",0)+excluded_unique>=coverage.get("unique_images_discovered",0)
+            coverage["complete"]=not warnings and not conflicts and not coverage.get("unresolved_visuals") and not coverage.get("unresolved_project_sections") and coverage.get("images_analyzed",0)+excluded_unique>=coverage.get("unique_images_discovered",0)
             spec_json.update(metadata); spec_json["ambiguities"]=list(dict.fromkeys(conflicts)); spec_json["json_schema"]=merged.json_schema()
             spec_id=str(uuid.uuid4())
             async with self._db() as db:
@@ -470,6 +631,9 @@ class BatchService:
                 await db.commit()
             if progress: await progress("ready",100,"Guideline is ready for inline schema review.")
             return cached[0],json.loads(cached[1]),False
+        except (GuidelineResponseError,ProviderError) as exc:
+            exc.completed_sections=len(references)
+            raise
         finally:
             shutil.rmtree(work,ignore_errors=True)
 
@@ -510,22 +674,31 @@ class BatchService:
                     if cell.hyperlink:
                         cell.hyperlink = None
 
-    async def create_batch(self, spec_id: str, files, template=None, external_authorized: bool = False) -> dict[str, Any]:
+    async def _batch_spec(self, spec_id, template, mappings, expected_revision, reviewed):
+        async with self._db() as db:
+            async with db.execute("SELECT spec_json FROM guideline_cache WHERE id=?", (spec_id,)) as cur:
+                row = await cur.fetchone()
+        if not row:
+            raise ValueError("Unknown or expired guideline specification.")
+        return snapshot(row[0], template, mappings, expected_revision, reviewed)
+
+    async def create_batch(self, spec_id: str, files, template=None, external_authorized: bool = False,
+                           *, mappings=None, expected_revision=None, reviewed=False, template_sha256=None) -> dict[str, Any]:
         if not external_authorized:
             raise ValueError("Confirm that documents are public or synthetic and permitted for the selected provider before processing.")
-        async with self._db() as db:
-            async with db.execute("SELECT id FROM guideline_cache WHERE id=?", (spec_id,)) as cur:
-                if not await cur.fetchone():
-                    raise ValueError("Unknown or expired guideline specification.")
         batch_id = str(uuid.uuid4())
         batch_dir = self.settings.storage_dir / "batches" / batch_id
-        batch_dir.mkdir(parents=True, exist_ok=True)
         template_path, template_json = None, None
         if template:
             name = Path(template.filename or "template.xlsx").name
             raw = await template.read(self.settings.max_template_mb*1024*1024+1)
             if len(raw)>self.settings.max_template_mb*1024*1024: raise ValueError(f"Template exceeds {self.settings.max_template_mb} MB.")
             template_json = await self.template_info(raw, name)
+        if template_sha256 and (not template or hashlib.sha256(raw).hexdigest()!=template_sha256):
+            raise ValueError("This workbook changed. Inspect it and confirm the mappings again.")
+        spec = await self._batch_spec(spec_id, template_json, mappings, expected_revision, reviewed)
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        if template:
             template_path = batch_dir / "template.xlsx"
             template_path.write_bytes(raw)
         aggregate_limit = self.settings.max_batch_mb * 1024 * 1024
@@ -572,39 +745,24 @@ class BatchService:
         async with self._db() as db:
             await db.execute("INSERT INTO batches(id,spec_id,template_path,template_json,status,total,uploaded_bytes,external_authorized) VALUES(?,?,?,?,?,?,?,1)",
                              (batch_id, spec_id, str(template_path) if template_path else None, template_dump, "queued", len(accepted), aggregate))
+            await db.execute("INSERT INTO batch_specs(batch_id,spec_json) VALUES(?,?)",
+                             (batch_id, json.dumps(spec,ensure_ascii=False)))
             await db.executemany("INSERT INTO documents(id,batch_id,source_name,storage_path,checksum,page,position,status) VALUES(?,?,?,?,?,?,?,'queued')",
                                  [(i, batch_id, n, p, h, page, pos) for i,n,p,h,page,pos in accepted])
             await db.commit()
         async with self._lock:
             for item in accepted:
                 self.queue.put_nowait(item[0])
-        suggestions = []
-        if template_json:
-            async with self._db() as db:
-                async with db.execute("SELECT spec_json FROM guideline_cache WHERE id=?", (spec_id,)) as cur:
-                    spec = json.loads((await cur.fetchone())[0])
-            headers = template_json["sheets"][0]["headers"]
-            for field in spec["fields"]:
-                target = field.get("output_column")
-                if not target:
-                    for sheet in template_json["sheets"]:
-                        target = next((f"{sheet['name']}!{h}" for h in sheet["headers"] if h and h.casefold().replace(" ", "_") == field["name"].casefold().replace(" ", "_")), None)
-                        if target: break
-                if target:
-                    suggestions.append({"field": field["name"], "column": target})
+        suggestions = suggest_mappings(spec["fields"],template_json) if template_json else []
         return {"batch_id": batch_id, "documents": len(accepted), "duplicates_skipped": duplicate_names,
                 "template": template_json, "suggested_mappings": suggestions, "status": "queued"}
 
-    async def initialize_batch(self, spec_id: str, template=None, external_authorized: bool = False) -> dict[str, Any]:
+    async def initialize_batch(self, spec_id: str, template=None, external_authorized: bool = False,
+                               *, mappings=None, expected_revision=None, reviewed=False, template_sha256=None) -> dict[str, Any]:
         if not external_authorized:
             raise ValueError("Confirm that documents are public or synthetic and permitted for the selected provider before processing.")
-        async with self._db() as db:
-            async with db.execute("SELECT id FROM guideline_cache WHERE id=?", (spec_id,)) as cur:
-                if not await cur.fetchone():
-                    raise ValueError("Unknown or expired guideline specification.")
         batch_id = str(uuid.uuid4())
         folder = self.settings.storage_dir / "batches" / batch_id
-        folder.mkdir(parents=True, exist_ok=True)
         template_path = template_info = None
         if template:
             name = Path(template.filename or "template.xlsx").name
@@ -612,12 +770,19 @@ class BatchService:
             if len(raw) > self.settings.max_template_mb * 1024 * 1024:
                 raise ValueError(f"Template exceeds {self.settings.max_template_mb} MB.")
             template_info = await self.template_info(raw, name)
+        if template_sha256 and (not template or hashlib.sha256(raw).hexdigest()!=template_sha256):
+            raise ValueError("This workbook changed. Inspect it and confirm the mappings again.")
+        spec = await self._batch_spec(spec_id, template_info, mappings, expected_revision, reviewed)
+        folder.mkdir(parents=True, exist_ok=True)
+        if template:
             template_path = folder / "template.xlsx"
             template_path.write_bytes(raw)
         async with self._db() as db:
             await db.execute("INSERT INTO batches(id,spec_id,template_path,template_json,status,total,external_authorized) VALUES(?,?,?,?,?,0,1)",
                              (batch_id, spec_id, str(template_path) if template_path else None,
                               json.dumps(template_info, ensure_ascii=False) if template_info else None, "queued"))
+            await db.execute("INSERT INTO batch_specs(batch_id,spec_json) VALUES(?,?)",
+                             (batch_id, json.dumps(spec,ensure_ascii=False)))
             await db.commit()
         return {"batch_id": batch_id, "template": template_info, "status": "ready_for_upload"}
 
@@ -682,11 +847,16 @@ class BatchService:
                     async with self._db() as db:
                         async with db.execute("SELECT COUNT(*),COALESCE(MAX(position),0) FROM documents WHERE batch_id=?",(batch_id,)) as cur:
                             current_count,max_position=await cur.fetchone()
+                        latest=(await db.execute_fetchall("SELECT status,uploaded_bytes FROM batches WHERE id=?", (batch_id,)))[0]
+                        if latest[0]=="cancelled":
+                            raise ValueError("Batch cancelled while uploading.")
+                        if latest[1]+size>self.settings.max_batch_mb*1024*1024:
+                            raise ValueError("Batch exceeds configured aggregate upload limit.")
                         if current_count+len(entries)>self.settings.max_batch_files:
                             raise ValueError(f"Batch exceeds the {self.settings.max_batch_files} page/image limit.")
                         entries=[entry[:6]+(max_position+n+1,) for n,entry in enumerate(entries)]
                         await db.executemany("INSERT INTO documents(id,batch_id,source_name,storage_path,checksum,page,position,status) VALUES(?,?,?,?,?,?,?,'queued')", entries)
-                        await db.execute("UPDATE batches SET total=total+?,uploaded_bytes=uploaded_bytes+?,status='processing',updated_at=CURRENT_TIMESTAMP WHERE id=?", (len(entries), size, batch_id))
+                        await db.execute("UPDATE batches SET total=total+?,uploaded_bytes=uploaded_bytes+?,status='processing',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='cancelled'", (len(entries), size, batch_id))
                         await db.commit()
                 except sqlite3.IntegrityError:
                     dest.unlink(missing_ok=True)
@@ -749,6 +919,7 @@ class BatchService:
             try:
                 if document_id is None:
                     return
+                await self.provider_ready.wait()
                 await self.process_document(document_id)
             finally:
                 self.queue.task_done()
@@ -756,7 +927,7 @@ class BatchService:
     @staticmethod
     def _required_missing(fields, record) -> bool:
         def missing(field, value):
-            if field.required and value is None:
+            if field.required and (value is None or (isinstance(value,str) and not value.strip())):
                 return True
             if isinstance(value, dict):
                 return any(missing(child, value.get(child.name)) for child in field.properties)
@@ -767,7 +938,7 @@ class BatchService:
 
     async def process_document(self, document_id: str):
         async with self._db() as db:
-            async with db.execute("SELECT d.*,b.spec_id,b.status AS batch_status,b.external_authorized,g.spec_json FROM documents d JOIN batches b ON b.id=d.batch_id JOIN guideline_cache g ON g.id=b.spec_id WHERE d.id=?", (document_id,)) as cur:
+            async with db.execute("SELECT d.*,b.spec_id,b.status AS batch_status,b.external_authorized,COALESCE(bs.spec_json,g.spec_json) spec_json FROM documents d JOIN batches b ON b.id=d.batch_id JOIN guideline_cache g ON g.id=b.spec_id LEFT JOIN batch_specs bs ON bs.batch_id=b.id WHERE d.id=?", (document_id,)) as cur:
                 doc = await cur.fetchone()
                 if not doc or doc["batch_status"] == "cancelled":
                     return
@@ -779,6 +950,7 @@ class BatchService:
             if cur.rowcount != 1:
                 return
             await db.commit()
+        selected_model="Provider"
         try:
             spec = json.loads(doc["spec_json"])
             source_base=Path(doc["source_name"]).name.casefold()
@@ -787,63 +959,86 @@ class BatchService:
                     prefix=str(raw_prefix).strip().casefold()
                     if not prefix: continue
                     if exclusion.get("leading_zero_policy")=="strip" and prefix.isdigit():
-                        name_digits="".join(re.findall(r"\d",source_base))
-                        matched=name_digits.lstrip("0").startswith(prefix.lstrip("0"))
+                        digits=re.match(r"\d+", source_base)
+                        matched=bool(digits and (digits.group().lstrip("0") or "0").startswith(prefix.lstrip("0") or "0"))
+                    elif exclusion.get("match_mode")=="exact": matched=source_base==prefix or Path(source_base).stem==prefix
                     else: matched=source_base.startswith(prefix)
                     if matched:
                         async with self._db() as db:
-                            await db.execute("UPDATE documents SET status='excluded',error=NULL,completed_at=CURRENT_TIMESTAMP WHERE id=?",(document_id,));await db.commit()
+                            await db.execute("UPDATE documents SET status='excluded' ,error=NULL,completed_at=CURRENT_TIMESTAMP WHERE id=?",(document_id,));await db.commit()
+                        await self._update_batch_status(doc["batch_id"])
                         return
             image, mime = await asyncio.to_thread(self._image_bytes, Path(doc["storage_path"]))
             primary_model=self.provider.primary_model() if hasattr(self.provider,"primary_model") else self.settings.nvidia_primary_model
-            fallback_model=self.settings.nvidia_fallback_model
+            fallback_model=(self.provider.fallback_model() if hasattr(self.provider,"fallback_model") else self.settings.nvidia_fallback_model)
             selected_model=primary_model
             spec_model=ExtractionSpec.model_validate({k:v for k,v in spec.items() if k != "json_schema"})
 
             def validated_records(response):
+                if str(response.get("finish_reason") or "").lower() in ("length","max_tokens"):
+                    raise ValueError("Truncated record response")
                 parsed=json.loads(response["text"])
+                if not isinstance(parsed,dict) or set(parsed)!={"records"}:
+                    raise ValueError("Unexpected record envelope")
                 found=parsed["records"]
-                if not isinstance(found,list) or not found: raise ValueError("No records")
+                if not isinstance(found,list) or (not found and not spec_model.allow_empty_records):
+                    raise ValueError("No records")
                 validator=spec_model.validator()
                 for record in found:
-                    validator.model_validate(record)
-                    if self._required_missing(spec_model.fields,record): raise ValueError("Required field unresolved")
+                    validator.model_validate(record, strict=True)
+                    for field, entries in spec_model.dictionaries.items():
+                        value=record.get(field)
+                        if isinstance(value,str) and value in entries:
+                            record.setdefault("_original_values",{})[field]=value
+                            record[field]=entries[value]
                 return found
 
             try:
                 result=await self.provider.extract_spec(primary_model,image,mime,spec)
             except ProviderError as primary_error:
                 # Never cross-route quota, rate-limit, authentication or access-denied failures.
-                if (not self.settings.enable_fallback_model or primary_error.quota_exhausted or
+                if (not self.settings.enable_fallback_model or not fallback_model or primary_model==fallback_model or primary_error.quota_exhausted or
                     primary_error.status_code in (401,403,402,404,429)):
                     raise
-                result=await self.provider.extract_spec(fallback_model,image,mime,spec)
                 selected_model=fallback_model
+                result=await self.provider.extract_spec(fallback_model,image,mime,spec)
             await self._record_usage(result)
+            first_model, first_result=selected_model, result
             unresolved=False
+            records=None
             try:
                 records=validated_records(result)
+                if any(self._required_missing(spec_model.fields,row) for row in records):
+                    raise ValueError("Required information is missing or illegible.")
             except (ValueError,ValidationError,TypeError,KeyError,json.JSONDecodeError):
                 try:
-                    if not self.settings.enable_fallback_model or fallback_model==selected_model:
+                    if not self.settings.enable_fallback_model or not fallback_model or fallback_model==selected_model:
                         raise RuntimeError("Fallback is disabled.")
+                    selected_model=fallback_model
                     fallback=await self.provider.extract_spec(fallback_model,image,mime,spec)
                     await self._record_usage(fallback)
-                    records=validated_records(fallback)
+                    alternative=validated_records(fallback)
+                    if records and (len(alternative)!=len(records) or any(self._required_missing(spec_model.fields,row) for row in alternative)):
+                        raise ValueError("Keep primary records for review.")
+                    records=alternative
                     result=fallback
-                    selected_model=fallback_model
                 except ProviderError:
-                    raise
-                except Exception:
-                    records=[{f.name:None for f in spec_model.fields}]
-                    records[0]["_evidence"]=[]
-                    records[0]["_unresolved_reason"]="Primary extraction was invalid; fallback was disabled or did not produce valid structured data."
-                    unresolved=True
-            if not isinstance(records, list) or not records:
-                records = [{f.name: None for f in spec_model.fields}]
-                records[0]["_evidence"] = []
-                records[0]["_unresolved_reason"] = "The model returned no document records."
-                unresolved = True
+                    if records is None:
+                        raise
+                    # A failed optional second opinion cannot erase a readable page.
+                    for row in records:
+                        if self._required_missing(spec_model.fields,row):
+                            row["_unresolved_reason"]="Required information is missing. The fallback provider was unavailable."
+                except (ValueError, TypeError, KeyError, RuntimeError):
+                    if records is None:
+                        records=[{f.name:None for f in spec_model.fields}]
+                        records[0]["_evidence"]=[]
+                        truncated=str(result.get("finish_reason") or "").lower() in ("length","max_tokens")
+                        records[0]["_unresolved_reason"]=("Response reached its output limit." if truncated else
+                            "No valid structured records were returned. Review the source or retry with another vision model.")
+                        unresolved=True
+            if records and result is first_result:
+                selected_model=first_model
             has_unresolved = unresolved
             rows_to_store = []
             for n, record in enumerate(records):
@@ -852,6 +1047,8 @@ class BatchService:
                 record["_provider"] = result.get("provider")
                 record["_model"] = result.get("model") or selected_model
                 row_unresolved = unresolved or self._required_missing(spec_model.fields, record)
+                if row_unresolved:
+                    record.setdefault("_unresolved_reason","Required information is missing or illegible.")
                 has_unresolved = has_unresolved or row_unresolved
                 rows_to_store.append((doc["batch_id"], document_id, n,
                                       json.dumps(record, ensure_ascii=False), int(row_unresolved)))
@@ -861,12 +1058,22 @@ class BatchService:
                     rows_to_store,
                 )
                 await db.execute("DELETE FROM records WHERE document_id=? AND record_index>=?", (document_id, len(records)))
-                await db.execute("UPDATE documents SET status=?,completed_at=CURRENT_TIMESTAMP WHERE id=?", ("unresolved" if has_unresolved else "complete", document_id))
+                status="unresolved" if has_unresolved else "complete" if records else "excluded"
+                issue=next((r.get("_unresolved_reason") for r in records if r.get("_unresolved_reason")),None)
+                await db.execute("UPDATE documents SET status=?,error=?,completed_at=CURRENT_TIMESTAMP WHERE id=?", (status,issue,document_id))
                 await db.commit()
         except Exception as exc:
             async with self._db() as db:
-                await db.execute("UPDATE documents SET status='failed',error=?,completed_at=CURRENT_TIMESTAMP WHERE id=?", (str(exc)[:500], document_id))
-                if isinstance(exc, ProviderError) and exc.quota_exhausted:
+                message = str(exc) if isinstance(exc, ProviderError) else f"Document processing failed ({type(exc).__name__})."
+                pause = False
+                if isinstance(exc,ProviderError):
+                    pause = (exc.quota_exhausted or exc.status_code in (401,402,403,404,408,429)
+                             or (exc.status_code or 0)>=500 or exc.status_code is None)
+                    message = f"{selected_model} · {exc.attempts} attempt(s). {message}"
+                    if pause:
+                        message = "Provider paused. " + message
+                await db.execute("UPDATE documents SET status='failed',error=?,completed_at=CURRENT_TIMESTAMP WHERE id=?", (message[:500], document_id))
+                if pause:
                     self.provider_ready.clear()
                     await db.execute("INSERT INTO runtime_flags(name,value) VALUES('provider_paused','1') ON CONFLICT(name) DO UPDATE SET value='1'")
                 await db.commit()
@@ -878,7 +1085,7 @@ class BatchService:
     async def resume_provider(self):
         async with self._db() as db:
             await db.execute("INSERT INTO runtime_flags(name,value) VALUES('provider_paused','0') ON CONFLICT(name) DO UPDATE SET value='0'")
-            async with db.execute("SELECT id FROM documents WHERE status='failed' AND (error LIKE '%quota or credits are exhausted%' OR error LIKE '%rate limit retries exhausted%') ORDER BY batch_id,position") as cur:
+            async with db.execute("SELECT id FROM documents WHERE batch_id IN (SELECT id FROM batches WHERE status!='cancelled') AND status='failed' AND (error LIKE 'Provider paused.%' OR error LIKE '%quota or credits are exhausted%' OR error LIKE '%rate limit retries exhausted%') ORDER BY batch_id,position") as cur:
                 ids=[r[0] for r in await cur.fetchall()]
             if ids:
                 marks=",".join("?" for _ in ids)
@@ -902,10 +1109,11 @@ class BatchService:
 
     async def _update_batch_status(self, batch_id: str):
         async with self._db() as db:
+            await db.execute("BEGIN IMMEDIATE")
             async with db.execute("SELECT status,COUNT(*) FROM documents WHERE batch_id=? GROUP BY status", (batch_id,)) as cur:
                 counts = dict(await cur.fetchall())
             remaining = sum(v for k,v in counts.items() if k in ("queued", "processing"))
-            status = "processing" if remaining else ("partial" if counts.get("failed") else "complete")
+            status = "processing" if remaining else ("partial" if counts.get("failed") or counts.get("unresolved") or counts.get("cancelled") else "complete")
             await db.execute("UPDATE batches SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='cancelled'", (status,batch_id))
             await db.commit()
 
@@ -926,7 +1134,8 @@ class BatchService:
             try:
                 started=datetime.fromisoformat(first_start.replace(" ","T").replace("Z","+00:00"))
                 if started.tzinfo is None: started=started.replace(tzinfo=timezone.utc)
-                elapsed=max(0.0,(datetime.now(timezone.utc)-started).total_seconds())
+                end = datetime.now(timezone.utc) if normalized["queued"]+normalized["processing"] else datetime.fromisoformat(batch["updated_at"]).replace(tzinfo=timezone.utc)
+                elapsed=max(0.0,(end-started).total_seconds())
             except ValueError: pass
         throughput=(normalized["complete"]+normalized["unresolved"]+normalized["excluded"])/(elapsed/60) if elapsed>0 else 0.0
         remaining=normalized["queued"]+normalized["processing"]
@@ -959,18 +1168,18 @@ class BatchService:
 
     async def issue_csv(self,batch_id:str)->bytes:
         async with self._db() as db:
-            async with db.execute("SELECT 1 FROM batches WHERE id=?",(batch_id,)) as cur:
-                if not await cur.fetchone(): raise KeyError("Batch not found.")
-            async with db.execute("SELECT r.data_json,d.source_name,d.page FROM records r JOIN documents d ON d.id=r.document_id WHERE r.batch_id=? AND r.unresolved=1 ORDER BY d.position,r.record_index",(batch_id,)) as cur:
-                unresolved=await cur.fetchall()
+            async with db.execute("SELECT COALESCE(bs.spec_json,g.spec_json) FROM batches b JOIN guideline_cache g ON g.id=b.spec_id LEFT JOIN batch_specs bs ON bs.batch_id=b.id WHERE b.id=?", (batch_id,)) as cur:
+                entry=await cur.fetchone()
+            if not entry: raise KeyError("Batch not found.")
+            unresolved=[(data,source,page) async for data,flag,source,page in self._record_rows(db,batch_id,json.loads(entry[0])) if flag]
             async with db.execute("SELECT source_name,page,status,error FROM documents WHERE batch_id=? AND status IN ('failed','cancelled') ORDER BY position",(batch_id,)) as cur:
                 failures=await cur.fetchall()
         stream=io.StringIO(newline="");writer=csv.writer(stream);writer.writerow(["Source filename","Page","Issue","Unverified record"])
-        for raw,source,page in unresolved:
-            data=json.loads(raw);issue=data.get("_unresolved_reason") or "Required information is missing or illegible."
-            writer.writerow([source,page,issue,json.dumps(data,ensure_ascii=False)])
+        for data,source,page in unresolved:
+            issue=data.get("_unresolved_reason") or "Required information is missing or illegible."
+            writer.writerow([_excel_value(source),page,_excel_value(issue),json.dumps(data,ensure_ascii=False)])
         for source,page,status,error in failures:
-            writer.writerow([source,page,error or f"Document {status}.",""])
+            writer.writerow([_excel_value(source),page,_excel_value(error or f"Document {status}."),""])
         return ("\ufeff"+stream.getvalue()).encode("utf-8")
 
     async def runtime_settings(self)->dict[str,str]:
@@ -1005,11 +1214,13 @@ class BatchService:
             await db.commit()
         for item in ids:
             self.queue.put_nowait(item)
+        if not ids and batch["status"]=="cancelled":
+            await self._update_batch_status(batch_id)
         return {"queued":len(ids)}
 
     async def retry(self, batch_id: str, document_id: str | None = None):
         async with self._db() as db:
-            sql = "SELECT id FROM documents WHERE batch_id=? AND status IN ('failed','unresolved','cancelled')"
+            sql = "SELECT id FROM documents WHERE batch_id=? AND status IN ('failed','unresolved')"
             args: tuple = (batch_id,)
             if document_id:
                 sql += " AND id=?"; args += (document_id,)
@@ -1018,14 +1229,54 @@ class BatchService:
             if ids:
                 placeholders=",".join("?" for _ in ids)
                 await db.execute(f"UPDATE documents SET status='queued',error=NULL WHERE id IN ({placeholders})",ids)
-            await db.execute("UPDATE batches SET status='processing',updated_at=CURRENT_TIMESTAMP WHERE id=?", (batch_id,)); await db.commit()
+                await db.execute("UPDATE batches SET status='processing',updated_at=CURRENT_TIMESTAMP WHERE id=?", (batch_id,))
+            await db.commit()
         for item in ids: self.queue.put_nowait(item)
         return {"queued":len(ids)}
 
+    async def _record_rows(self, db, batch_id, spec):
+        """Apply an approved boundary rule without changing the per-page evidence."""
+        key=spec.get("adjacent_record_key")
+        pending=None
+        last_position=None
+        async with db.execute(
+            "SELECT r.data_json,r.unresolved,d.source_name,d.page,d.position FROM records r "
+            "JOIN documents d ON d.id=r.document_id WHERE r.batch_id=? ORDER BY d.position,r.record_index",
+            (batch_id,)
+        ) as cur:
+            async for raw,unresolved,source,page,position in cur:
+                row=json.loads(raw)
+                identifier=row.get(key)
+                if key and pending and last_position+1==position and isinstance(identifier,str) and identifier.strip() and pending[0].get(key)==identifier:
+                    prev, flag, src, num=pending
+                    names=[f["name"] for f in spec["fields"]]
+                    if all(prev.get(k) is None or row.get(k) is None or prev[k]==row[k] for k in names):
+                        for k in names:
+                            if prev.get(k) is None: prev[k]=row.get(k)
+                        prev.setdefault("_continuations",[]).append({"source":source,"page":page,
+                            "model":row.get("_model"),"provider":row.get("_provider"),"evidence":row.get("_evidence",[])})
+                        if unresolved:
+                            prev.setdefault("_unresolved_reason",row.get("_unresolved_reason") or "Review this continuation.")
+                        pending=(prev,flag or unresolved,src,num)
+                        last_position=position
+                        continue
+                    prev["_unresolved_reason"]="Conflicting values across adjacent records with the same key."
+                    pending=(prev,True,src,num)
+                    row["_unresolved_reason"]=prev["_unresolved_reason"]
+                    unresolved=True
+                if pending:
+                    yield pending
+                pending=(row,unresolved,source,page)
+                last_position=position
+            if pending:
+                yield pending
+
     async def results(self, batch_id: str):
         async with self._db() as db:
-            async with db.execute("SELECT r.data_json FROM records r JOIN documents d ON d.id=r.document_id WHERE r.batch_id=? ORDER BY d.position,r.record_index",(batch_id,)) as cur:
-                return [json.loads(row[0]) for row in await cur.fetchall()]
+            async with db.execute("SELECT COALESCE(bs.spec_json,g.spec_json) FROM batches b JOIN guideline_cache g ON g.id=b.spec_id LEFT JOIN batch_specs bs ON bs.batch_id=b.id WHERE b.id=?",(batch_id,)) as cur:
+                entry=await cur.fetchone()
+            if not entry: raise KeyError("Batch not found.")
+            return [row async for row,_,_,_ in self._record_rows(db,batch_id,json.loads(entry[0]))]
 
     async def export_workbook(self, batch_id: str, include_issues: bool = True) -> bytes:
         from openpyxl import Workbook, load_workbook
@@ -1033,50 +1284,48 @@ class BatchService:
             async with db.execute("SELECT template_path,spec_id FROM batches WHERE id=?",(batch_id,)) as cur:
                 batch=await cur.fetchone()
             if not batch: raise KeyError("Batch not found.")
-            async with db.execute("SELECT spec_json FROM guideline_cache WHERE id=?",(batch["spec_id"],)) as cur:
+            async with db.execute("SELECT COALESCE((SELECT spec_json FROM batch_specs WHERE batch_id=?),spec_json) FROM guideline_cache WHERE id=?",(batch_id,batch["spec_id"])) as cur:
                 spec=json.loads((await cur.fetchone())[0])
             async with db.execute("SELECT source_name,page,status,error FROM documents WHERE batch_id=? AND status IN ('failed','cancelled') ORDER BY position",(batch_id,)) as cur:
                 document_issues=await cur.fetchall()
             if not batch["template_path"]:
                 return await self._export_default_workbook(db, batch_id, spec, include_issues, document_issues)
-            async with db.execute("SELECT r.data_json,r.unresolved,d.source_name,d.page FROM records r JOIN documents d ON d.id=r.document_id WHERE r.batch_id=? ORDER BY d.position,r.record_index",(batch_id,)) as cur:
-                rows=[(json.loads(r[0]),r[1],r[2],r[3]) for r in await cur.fetchall()]
-        if batch["template_path"]:
-            wb=load_workbook(batch["template_path"])
-            self._sanitize_template(wb)
-            template_info=self.template_info_sync(wb)
-            sheet_specs=[(wb[s["name"]],s["headers"],s["header_row"]) for s in template_info["sheets"]]
-            # Keep the original template untouched; clear example/body values in
-            # this export copy while retaining row styles and exact headers.
-            for ws,headers,header_row in sheet_specs:
-                for row in ws.iter_rows(min_row=header_row+1):
-                    for cell in row[:len(headers)]:
-                        if cell.value is not None: cell.value=None
-        else:
-            wb=Workbook(); ws=wb.active; ws.title="Extracted Data"
-            headers=[f.get("output_column") or f["name"] for f in spec["fields"]]
-            headers.extend(["Source filename","Page","AI status"])
-            ws.append(headers)
-            sheet_specs=[(ws,headers,1)]
+            rows=[entry async for entry in self._record_rows(db,batch_id,spec)]
+        wb=load_workbook(batch["template_path"])
+        self._sanitize_template(wb)
+        template_info=self.template_info_sync(wb)
         field_list=spec["fields"]
-        for data, unresolved, source, page in rows:
+        if spec.get("guideline_revision"):
+            # New batches have exact, prevalidated bindings. Never rematch during export.
+            mappings=[{"field":f["name"],"column":f.get("output_column")} for f in field_list]
+        else:
+            mappings=suggest_mappings(field_list,template_info)
+        sheet_specs=[]
+        for sheet in template_info["sheets"]:
+            ws=wb[sheet["name"]]
+            headers=sheet["headers"]
+            header_row=sheet["header_row"]
+            mapping={h:m["field"] for m in mappings for h in headers if m["column"]==f"{ws.title}!{h}"}
+            for header, key in (("ImageName","_source_filename"),("Source filename","_source_filename"),
+                                ("Page","_page"),("AI status","_ai_status")):
+                if header in headers:
+                    mapping.setdefault(header,key)
+            if not mapping:
+                continue
+            sheet_specs.append((ws,headers,header_row,mapping))
+            if not ws.column_dimensions and ws.sheet_format.defaultColWidth is None:
+                from openpyxl.utils import get_column_letter
+                for col,h in enumerate(headers,1):
+                    width=max([len(h),*(len(str(data.get(mapping.get(h)) or "")) for data,_,_,_ in rows)])
+                    ws.column_dimensions[get_column_letter(col)].width=min(60,max(12,width+4))
+            for row in ws.iter_rows(min_row=header_row+1):
+                for cell in row[:len(headers)]:
+                    if cell.value is not None: cell.value=None
+        if not sheet_specs:
+            raise ValueError("No fields are mapped to template columns. Review the field mappings.")
+        for row_offset,(data, unresolved, source, page) in enumerate(rows,1):
             data["_ai_status"]="Unverified" if not unresolved else "Unverified — unresolved values"
-            for sheet_index,(ws,headers,header_row) in enumerate(sheet_specs):
-                mapping={}
-                for field in field_list:
-                    explicit=field.get("output_column")
-                    if explicit:
-                        if "!" in explicit:
-                            target_sheet,target_header=explicit.split("!",1)
-                            if target_sheet==ws.title and target_header in headers:
-                                mapping[target_header]=field["name"]
-                        elif explicit in headers and next((w.title for w,h,_ in sheet_specs if explicit in h),None)==ws.title:
-                            mapping[explicit]=field["name"]
-                    else:
-                        target=next((h for h in headers if h and h.casefold().replace(" ","_")==field["name"].casefold().replace(" ","_")),None)
-                        if target: mapping[target]=field["name"]
-                if sheet_index==0:
-                    mapping.update({"Source filename":"_source_filename","Page":"_page","AI status":"_ai_status"})
+            for ws,headers,header_row,mapping in sheet_specs:
                 vals=[]
                 for header in headers:
                     source_field=mapping.get(header)
@@ -1088,12 +1337,8 @@ class BatchService:
                         value=field_spec.get("missing_value",spec.get("missing_value"))
                     if isinstance(value,(dict,list)):
                         value=json.dumps(value,ensure_ascii=False)
-                    if isinstance(value,str) and value.startswith(("=","+","-","@")):
-                        value="'"+value
-                    vals.append(value)
-                if not any(v is not None for v in vals):
-                    continue
-                target_row=next((r for r in range(header_row+1,ws.max_row+2) if all(ws.cell(r,c).value is None for c in range(1,max(1,len(headers))+1))),ws.max_row+1)
+                    vals.append(_excel_value(value))
+                target_row=header_row+row_offset
                 style_row=header_row+1
                 for col,value in enumerate(vals,1):
                     cell=ws.cell(target_row,col,value=value)
@@ -1104,15 +1349,15 @@ class BatchService:
                 if batch["template_path"] and ws.row_dimensions[style_row].height:
                     ws.row_dimensions[target_row].height=ws.row_dimensions[style_row].height
         if include_issues:
-            if "Issues" in wb.sheetnames:
-                del wb["Issues"]
             issues=wb.create_sheet("Issues")
             issues.append(["Source filename","Page","Issue","AI status"])
+            for col,width in zip("ABCD",(36,10,76,24)):
+                issues.column_dimensions[col].width=width
             for data,unresolved,source,page in rows:
                 if unresolved:
-                    issues.append([source,page,"One or more required fields are missing or illegible.","Unverified"])
+                    issues.append([_excel_value(source),page,_excel_value(data.get("_unresolved_reason") or "Required information is missing."),"Unverified"])
             for source,page,status,error in document_issues:
-                issues.append([source,page,error or f"Document was {status}.","Unverified"])
+                issues.append([_excel_value(source),page,_excel_value(error or f"Document was {status}."),"Unverified"])
         out=io.BytesIO(); wb.save(out); return out.getvalue()
 
     async def _export_default_workbook(self, db, batch_id: str, spec: dict[str, Any],
@@ -1121,36 +1366,28 @@ class BatchService:
         from openpyxl import Workbook
         wb = Workbook(write_only=True)
         data_sheet = wb.create_sheet("Extracted Data")
-        fields = spec["fields"]
-        data_sheet.append([*(f.get("output_column") or f["name"] for f in fields),
+        fields = [field for field in spec["fields"] if not field.get("skip_output")]
+        data_sheet.append([*(_excel_value(f.get("output_column") or f["name"]) for f in fields),
                            "Source filename", "Page", "AI status"])
         issue_sheet = wb.create_sheet("Issues") if include_issues else None
         if issue_sheet:
             issue_sheet.append(["Source filename", "Page", "Issue", "AI status"])
-        async with db.execute(
-            "SELECT r.data_json,r.unresolved,d.source_name,d.page "
-            "FROM records r JOIN documents d ON d.id=r.document_id "
-            "WHERE r.batch_id=? ORDER BY d.position,r.record_index", (batch_id,)
-        ) as cur:
-            async for raw, unresolved, source, page in cur:
-                record = json.loads(raw)
-                values = []
-                for field in fields:
-                    value = record.get(field["name"])
-                    if value is None:
-                        value = field.get("missing_value", spec.get("missing_value"))
-                    if isinstance(value, (dict, list)):
-                        value = json.dumps(value, ensure_ascii=False)
-                    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
-                        value = "'" + value
-                    values.append(value)
-                ai_status = "Unverified — unresolved values" if unresolved else "Unverified"
-                data_sheet.append([*values, source, page, ai_status])
-                if issue_sheet and unresolved:
-                    issue_sheet.append([source, page, "One or more required fields are missing or illegible.", "Unverified"])
+        async for record, unresolved, source, page in self._record_rows(db,batch_id,spec):
+            values = []
+            for field in fields:
+                value = record.get(field["name"])
+                if value is None:
+                    value = field.get("missing_value", spec.get("missing_value"))
+                if isinstance(value, (dict, list)):
+                    value = json.dumps(value, ensure_ascii=False)
+                values.append(_excel_value(value))
+            ai_status = "Unverified — unresolved values" if unresolved else "Unverified"
+            data_sheet.append([*values, _excel_value(source), page, ai_status])
+            if issue_sheet and unresolved:
+                issue_sheet.append([_excel_value(source), page, _excel_value(record.get("_unresolved_reason") or "One or more required fields are missing or illegible."), "Unverified"])
         if issue_sheet:
             for source, page, status, error in document_issues:
-                issue_sheet.append([source, page, error or f"Document was {status}.", "Unverified"])
+                issue_sheet.append([_excel_value(source), page, _excel_value(error or f"Document was {status}."), "Unverified"])
         out = io.BytesIO()
         wb.save(out)
         return out.getvalue()

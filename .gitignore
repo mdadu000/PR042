@@ -18,6 +18,8 @@ storage/**
 !backend/tests/fixtures/synthetic_record.png
 !benchmarks/fixtures/*.png
 !benchmarks/results/synthetic_ground_truth.xlsx
+!outputs/acceptance/Synthetic-register-unverified.xlsx
+!outputs/acceptance/Illustrated-register-unverified.xlsx
 
 !backend/tests/fixtures/synthetic_multilingual.png
 

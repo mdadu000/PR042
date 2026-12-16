@@ -116,12 +116,12 @@ def test_repeated_placements_share_one_decoded_media_file(tmp_path):
 
 def test_project_specification_discovery_is_dynamic_and_filters_reference_noise():
     from app.batches import _discover_project_specs
-    sections=['Worksheet: Overview; row 1: A1=Project AB12_036',
-              'Worksheet: Overview; row 2: A1=Project AB12_042',
-              'Worksheet: Rules; row 8: A1=AB12_036 requirements',
-              'Worksheet: Rules; row 9: A1=AB12_042 requirements',
+    sections=['Worksheet: Overview; row 1: A1=Project DEMO_036',
+              'Worksheet: Overview; row 2: A1=Project DEMO_042',
+              'Worksheet: Rules; row 8: A1=DEMO_036 requirements',
+              'Worksheet: Rules; row 9: A1=DEMO_042 requirements',
               'Worksheet: Images; row 4: A1=I4387439-00022']
-    assert _discover_project_specs(sections,'guideline.xlsx')==['AB12_036','AB12_042']
+    assert _discover_project_specs(sections,'guideline.xlsx')==['DEMO_036','DEMO_042']
     assert _discover_project_specs([], 'Client Specification XY7-040.xlsx')==['XY7-040']
 
 

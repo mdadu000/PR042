@@ -13,7 +13,18 @@ foreach ($Entry in @(@{ id=[int]$Record.backend_pid; expected="uvicorn" },@{ id=
     } else {
         $Command.Contains($Entry.expected)
     }
-    if ($BelongsToProject) { Stop-Process -Id $Entry.id -Force }
+    if ($BelongsToProject) {
+        # A Windows venv can launch a separate Python interpreter that owns the socket.
+        if ($Entry.expected -eq "uvicorn") {
+            $Children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($Entry.id)"
+            foreach ($Child in $Children) {
+                if ($Child.Name -eq "python.exe" -and $Child.CommandLine.Contains("uvicorn app.main:app") -and $Child.CommandLine.Contains($ProjectRoot)) {
+                    Stop-Process -Id $Child.ProcessId -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        Stop-Process -Id $Entry.id -ErrorAction SilentlyContinue
+    }
 }
 Remove-Item -LiteralPath $PidFile -Force
 Write-Output "Historical Document AI Lite backend and frontend stopped."

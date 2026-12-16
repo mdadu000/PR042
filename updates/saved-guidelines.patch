@@ -1,0 +1,468 @@
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -14,7 +14,9 @@
+ type Batch = { batch_id: string; status: string; total: number; uploaded_bytes: number; counts: Record<string, number>; documents: DocumentRow[]; elapsed_seconds: number; eta_seconds: number | null; throughput_per_minute: number }
+ type Usage = { requests_with_usage: number; prompt_tokens: number; completion_tokens: number; total_tokens: number }
+ type Settings = { api_key_configured: boolean; primary_provider: 'auto'|'nvidia'|'gemini'|'groq'; primary_model: string; fallback_model: string; max_concurrency: number; requests_per_minute: number; processing_mode: string; enable_fallback_model: boolean; provider_paused: boolean; max_batch_files: number; max_batch_mb: number; max_guideline_mb:number; max_template_mb:number; max_image_mb:number; max_pdf_mb:number; concurrent_uploads:number; min_free_disk_gb:number; usage: Usage; providers?:Array<{provider:string;enabled:boolean;credential_configured:boolean;verified:boolean;models?:Array<{id:string;capability:string;use:string;check_status:string}>}> }
+-type GuidelineJob={job_id:string;status:string;stage:string;percent:number;detail:string;error?:string;failed_stage?:string;model?:string;section?:string;http_status?:number;attempts?:number;completed_sections?:number;quota_exhausted?:boolean;spec_id?:string;cached?:boolean;spec?:Spec;json_schema?:unknown;project_ids?:string[]}
++type SavedGuideline = { spec_id:string; source_name:string; created_at:string; project?:string|null; field_count:number; review_required:boolean }
++type Interpretation = { spec_id:string; spec:Spec; revision?:string; review_required?:boolean }
++type GuidelineJob={job_id:string;revision?:string;review_required?:boolean;status:string;stage:string;percent:number;detail:string;error?:string;failed_stage?:string;model?:string;section?:string;http_status?:number;attempts?:number;completed_sections?:number;quota_exhausted?:boolean;spec_id?:string;cached?:boolean;spec?:Spec;json_schema?:unknown;project_ids?:string[]}
+ type GuidelineCoverage={worksheets_discovered?:number;worksheets_interpreted?:number;unique_images_discovered?:number;images_analyzed?:number;image_placements?:number;images_reused?:number;images_excluded?:Array<{media:string;reason:string}>;unresolved_visuals?:string[];unresolved_project_sections?:string[];conflicts?:string[];complete?:boolean}
+ type HistoryEntry = { id: string; status: string; total: number; created_at: string; complete: number; failed: number; unresolved: number; queued: number; processing: number }
+ 
+@@ -57,6 +59,15 @@
+   const [settingsBusy, setSettingsBusy] = useState(false)
+   const [connectionMessage, setConnectionMessage] = useState('')
+   const [connected, setConnected] = useState(false)
++  const [library, setLibrary] = useState<SavedGuideline[]>([])
++  const [libraryError, setLibraryError] = useState('')
++  const [revision, setRevision] = useState('')
++  const [reviewRequired, setReviewRequired] = useState(false)
++  const [reviewed, setReviewed] = useState(false)
++  const [rulesDirty, setRulesDirty] = useState(false)
++  const [bindings, setBindings] = useState<(string|null)[]>([])
++  const [templateHash, setTemplateHash] = useState('')
++  const [omitOptional, setOmitOptional] = useState(false)
+   const [guide, setGuide] = useState<File | null>(null)
+   const guidelineJobId=useRef<string|null>(sessionStorage.getItem('historical-ai-guideline-job'))
+   const [guidelineJob,setGuidelineJob]=useState<GuidelineJob|null>(()=>{
+@@ -73,6 +84,8 @@
+   const [templateInfo, setTemplateInfo] = useState<{sheets:Array<{name:string;headers:string[]}>}|null>(null)
+   const [files, setFiles] = useState<File[]>([])
+   const [batchId, setBatchId] = useState(localStorage.getItem('historical-ai-batch') || '')
++  const activeBatchId=useRef(batchId)
++  activeBatchId.current=batchId
+   const [uploadBatchId, setUploadBatchId] = useState('')
+   const [batch, setBatch] = useState<Batch | null>(null)
+   const [records, setRecords] = useState<RecordRow[]>([])
+@@ -90,6 +103,17 @@
+ 
+   useEffect(() => { folderInput.current?.setAttribute('webkitdirectory', ''); folderInput.current?.setAttribute('directory', '') }, [])
+ 
++  const refreshLibrary = useCallback(async () => {
++    try {
++      const data=await request<{guidelines:SavedGuideline[]}>('/guidelines')
++      setLibrary(data.guidelines || [])
++      setLibraryError('')
++    } catch {
++      setLibraryError('Could not load saved guidelines. Check the local API and refresh the list.')
++    }
++  }, [])
++  useEffect(()=>{ void refreshLibrary() },[refreshLibrary])
++
+   const refreshSettings = useCallback(async () => {
+     try { setSettings(await request<Settings>('/settings')); setConnected(true) }
+     catch { setConnected(false) }
+@@ -99,9 +123,10 @@
+     if (!batchId) return
+     try {
+       const next = await request<Batch>(`/batches/${batchId}`)
++      if(activeBatchId.current!==batchId)return
+       setBatch(next)
+       const data = await request<{rows:RecordRow[];verified:boolean}>(`/batches/${batchId}/results`)
+-      setRecords(data.rows)
++      if(activeBatchId.current===batchId)setRecords(data.rows)
+     } catch { /* retain last known batch state during temporary disconnects */ }
+   }, [batchId])
+ 
+@@ -155,16 +180,28 @@
+   const tooLargeTemplate=!!template&&!!settings&&template.size>settings.max_template_mb*1024*1024
+   const tooLargeInputs=!!settings&&files.some(file=>file.size>(file.name.toLowerCase().endsWith('.pdf')?settings.max_pdf_mb:settings.max_image_mb)*1024*1024)
+   const guidelineCoverage=spec?.coverage as GuidelineCoverage|undefined
+-  const mappedColumns = spec?.fields.map(field=>field.output_column).filter(Boolean) || []
+-  const mappingProblem = !!template && (!templateInfo || !mappedColumns.length || mappedColumns.some(column=>!previewHeaders.some(h=>h.value===column)) || new Set(mappedColumns).size!==mappedColumns.length)
++  const selectedGuide = library.find(item=>item.spec_id===specId)
++  const mappedColumns = bindings.filter((column):column is string=>!!column)
++  const missingRequired = spec?.fields.filter((field,i)=>field.required&&!bindings[i]) || []
++  const missingOptional = spec?.fields.filter((field,i)=>!field.required&&!bindings[i]) || []
++  const mappingProblem = !template ? ''
++    : !templateInfo ? 'Inspect the Excel template using Suggest mappings.'
++    : missingRequired.length ? 'Map required fields including '+missingRequired.slice(0,3).map(field=>field.name).join(', ')+'.'
++    : !mappedColumns.length ? 'Map at least one field to a template column.'
++    : mappedColumns.some(column=>previewHeaders.filter(h=>h.value===column).length!==1)
++      || new Set(mappedColumns).size!==mappedColumns.length ? 'Use a distinct, unambiguous column for every mapped field.'
++    : missingOptional.length&&!omitOptional ? 'Map the remaining optional fields or confirm leaving them out.'
++    : ''
+   const startReason = schemaDraft!==null ? 'Save or discard the advanced schema edits first.'
++    : rulesDirty ? 'Save the changed guideline rules before starting.'
++    : reviewRequired&&!reviewed ? 'Review the guideline warnings before starting.'
+     : !connected ? 'Connect the local API first.'
+     : !settings?.api_key_configured || settings.primary_model==='auto' ? 'Configure an available vision provider in settings.'
+     : settings.provider_paused ? 'Resume the provider queue first.'
+     : !externalConsent ? 'Confirm authorization for cloud processing.'
+-    : !specId || !spec?.fields?.length ? 'Interpret a guideline first.'
++    : !specId || !spec?.fields?.length ? 'Select a saved guideline or interpret a new one.'
+     : overCount||overSize||tooLargeGuide||tooLargeInputs||tooLargeTemplate ? 'Reduce the selection to the displayed limits.'
+-    : mappingProblem ? 'Suggest mappings and select distinct output columns before starting.'
++    : mappingProblem ? mappingProblem
+     : !files.length ? 'Select at least one supported document.'
+     : ''
+   const guidelinePaused=guidelineJob?.status==='paused'
+@@ -179,17 +216,65 @@
+     return ()=>window.clearInterval(timer)
+   },[guidelineRunning,guidelineJob?.stage,guidelineJob?.detail])
+ 
++  function prepareNextBatch(){
++    setFiles([])
++    setTemplate(null)
++    resetMappings()
++    setExternalConsent(false)
++    setReviewed(false)
++    setGuidelineJob(null)
++    setError('')
++    setMessage('Guideline retained. Select a new workbook and images. Your previous results are in Batch history.')
++    setBatchId('')
++    localStorage.removeItem('historical-ai-batch')
++    setBatch(null)
++    setRecords([])
++    setQuery('')
++  }
++
++  function resetMappings(){
++    setTemplateInfo(null)
++    setBindings([])
++    setTemplateHash('')
++    setOmitOptional(false)
++    setUploadBatchId('')
++  }
++
++  function acceptInterpretation(data:Interpretation){
++    setSpecId(data.spec_id)
++    setSpec(data.spec)
++    setRevision(data.revision||'')
++    setReviewRequired(data.review_required??((data.spec.coverage as GuidelineCoverage|undefined)?.complete===false))
++    setReviewed(false)
++    setRulesDirty(false)
++    setSchemaDraft(null)
++    resetMappings()
++  }
++
++  async function loadGuideline(id:string){
++    selectGuideline(null)
++    if(!id)return
++    const data=await request<Interpretation>('/guidelines/'+encodeURIComponent(id))
++    if(data.spec_id!==id||!data.spec?.fields?.length||!data.revision)throw new Error('This saved guideline is incomplete. Refresh the list.')
++    acceptInterpretation(data)
++    setMessage('Saved rules loaded locally. Choose your Excel template and documents.')
++  }
++
+   function selectGuideline(file: File | null) {
+     sessionStorage.removeItem('historical-ai-guideline-job')
+     guidelineJobId.current=null
+     setGuidelineJob(null)
+     setGuide(file)
+-    setUploadBatchId('')
++    setRulesDirty(false)
++    setReviewRequired(false)
++    setReviewed(false)
++    setRevision('')
++    resetMappings()
+     setSchemaDraft(null)
+     setSpec(null)
+     setExternalConsent(false)
+     setSpecId('')
+-    setTemplateInfo(null)
++    setMessage('')
+     setError(file&&settings&&file.size>settings.max_guideline_mb*1024*1024?`Guideline exceeds ${settings.max_guideline_mb} MB.`:'')
+   }
+ 
+@@ -242,7 +327,16 @@
+       if(job.status==='paused')return
+       if(job.status==='cancelled'){sessionStorage.removeItem('historical-ai-guideline-job');guidelineJobId.current=null;throw new Error('Guideline interpretation was cancelled.')}
+       if(job.status==='awaiting_selection'){setProjectChoice('');return}
+-      if((job.status==='ready'||job.status==='ready_with_warnings')&&job.spec&&job.spec_id){sessionStorage.removeItem('historical-ai-guideline-job');guidelineJobId.current=null;setSpecId(job.spec_id);setSchemaDraft(null);setSpec(job.spec);setTemplateInfo(null);setMessage(job.status==='ready_with_warnings'?'Guideline interpreted with unresolved coverage or conflicting instructions; inspect the coverage details.':job.cached?'Loaded the cached guideline interpretation.':'Guideline interpreted. Review detected fields and any ambiguities inline.');return}
++      if((job.status==='ready'||job.status==='ready_with_warnings')&&job.spec&&job.spec_id){
++        sessionStorage.removeItem('historical-ai-guideline-job')
++        guidelineJobId.current=null
++        acceptInterpretation({...job,spec:job.spec,spec_id:job.spec_id})
++        setGuide(null)
++        await refreshLibrary()
++        setMessage(job.status==='ready_with_warnings'?'Saved locally. Review coverage warnings and conflicting instructions.':
++          job.cached?'Loaded the cached guideline interpretation.':'Guideline saved. Reuse it from Saved guidelines for future batches.')
++        return
++      }
+       await new Promise(resolve=>window.setTimeout(resolve,900))
+     }
+   }
+@@ -271,11 +365,13 @@
+   }
+ 
+   async function inspectTemplate() {
+-    if (!template || !specId) throw new Error('Interpret the guideline before inspecting a template.')
++    if (!template || !specId || !spec) throw new Error('Interpret the guideline before inspecting a template.')
+     const form = new FormData(); form.append('spec_id', specId); form.append('file', template)
+-    const data = await request<{template:{sheets:Array<{name:string;headers:string[]}>};suggested_mappings:Array<{field:string;column:string|null}>}>('/templates/inspect', { method:'POST', body:form })
++    resetMappings()
++    const data = await request<{template:{sheets:Array<{name:string;headers:string[]}>};template_sha256:string;suggested_mappings:Array<{field:string;column:string|null}>}>('/templates/inspect', { method:'POST', body:form })
+     setTemplateInfo(data.template)
+-    setSpec(old => old ? ({ ...old, fields: old.fields.map(field => ({ ...field, skip_output:!data.suggested_mappings.find(item => item.field === field.name)?.column, output_column: data.suggested_mappings.find(item => item.field === field.name)?.column || null })) }) : old)
++    setTemplateHash(data.template_sha256)
++    setBindings(spec.fields.map(field=>data.suggested_mappings.find(item=>item.field===field.name)?.column||null))
+     setMessage('Template inspected. Review the column mappings before starting extraction.')
+   }
+ 
+@@ -286,9 +382,11 @@
+       try { payload=JSON.parse(schemaDraft) }
+       catch { throw new Error('The JSON is incomplete. Correct it or discard the edits.') }
+     }
+-    const data = await request<{spec:Spec}>(`/guidelines/${specId}`, { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) })
+-    setSpec(data.spec)
+-    setSchemaDraft(null)
++    const headers:Record<string,string>={'Content-Type':'application/json'}
++    if(revision) headers['If-Match']=revision
++    const data=await request<Interpretation>('/guidelines/'+encodeURIComponent(specId), {method:'PUT',headers,body:JSON.stringify(payload)})
++    acceptInterpretation(data)
++    await refreshLibrary()
+   }
+ 
+   async function checksum(file: File) {
+@@ -307,10 +405,19 @@
+     if (!specId || !spec) throw new Error('Interpret the client guideline before starting extraction.')
+     if (!files.length) throw new Error('Add images, TIFF files, or PDFs to the batch first.')
+     if (overCount || overSize || tooLargeInputs || tooLargeTemplate || tooLargeGuide) throw new Error('This selection exceeds one of the displayed file, image, template or aggregate limits.')
+-    if(!resume)await persistSpec()
++
+     let currentId = batchId
+     if (!resume || !currentId) {
+-      const form = new FormData(); form.append('spec_id', specId); form.append('external_processing_authorized','true'); if (template) form.append('template', template)
++      const form = new FormData()
++      form.append('spec_id',specId)
++      form.append('guideline_revision',revision)
++      form.append('reviewed_warnings',String(reviewed))
++      form.append('external_processing_authorized','true')
++      if(template){
++        form.append('template',template)
++        form.append('template_sha256',templateHash)
++        form.append('mappings',JSON.stringify(spec.fields.map((field,i)=>({field:field.name,column:bindings[i]||null}))))
++      }
+       const created = await request<{batch_id:string}>('/batches/init', { method:'POST', body:form })
+       currentId = created.batch_id; setBatchId(currentId); setUploadBatchId(currentId)
+     } else {
+@@ -332,7 +439,7 @@
+       if(failed?.status==='rejected')throw new Error(failed.reason.message+' Uploaded files were saved. Use Resume upload to continue.')
+     } finally { setUploading(null) }
+     setMessage(`${queued} new files queued${skipped ? ` · ${skipped} already uploaded` : ''}.`)
+-    await refreshBatch()
++    if(currentId===batchId)await refreshBatch()
+   }
+ 
+   async function downloadWorkbook(kind: 'complete'|'partial') {
+@@ -407,6 +514,24 @@
+       || (name==='gemini'?'gemini-3.5-flash-lite':name==='groq'?'qwen/qwen3.8-27b':'qwen/qwen4-35b-a3b')
+     setDraft('primary_model',`${name}:${model}`)
+   }
++  function fieldRow(field:Field,index:number){
++    return <div className="field-row" key={field.name}>
++      <span className="field-name" title={field.description}>{field.name}</span>
++      <span className="field-type">{field.type}</span>
++      <span className="required-mark">{field.required?'Required':'Optional'}</span>
++      {templateInfo&&<select disabled={schemaDraft!==null||loading} aria-label={'Output column for '+field.name}
++        value={bindings[index]||''} onChange={e=>{
++          const column=e.target.value||null
++          setBindings(current=>current.map((old,i)=>i===index?column:old))
++          setOmitOptional(false)
++          setUploadBatchId('')
++        }}>
++        <option value="">Unmapped</option>
++        {previewHeaders.map((item,i)=><option key={i} value={item.value}>{item.label}</option>)}
++      </select>}
++    </div>
++  }
++
+   const visibleDocs = batch?.documents || []
+   const pageIssues = visibleDocs.filter(doc=>doc.error)
+   const hasIssues = !!batch && (batch.counts.failed + batch.counts.unresolved + batch.counts.cancelled > 0 || records.some(row=>row._unresolved_reason))
+@@ -435,14 +560,34 @@
+         <div className="dashboard-grid">
+           <div className="workflow-stack">
+             <section className="panel workflow-panel">
+-              <div className="panel-heading"><div className="step-badge">01</div><div><h2>Client instructions</h2><p>Upload one set of extraction rules for this batch.</p></div><span className="optional-tag">STEP 1</span></div>
+-              <div className="file-row">
++              <div className="panel-heading"><div className="step-badge">01</div><div><h2>Client instructions</h2><p>Reuse saved rules or interpret a new guideline once.</p></div><span className="optional-tag">STEP 1</span></div>
++              <div className="saved-picker">
++                <label className="setting-label">Saved guidelines
++                  <select value={specId} disabled={loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'||schemaDraft!==null||rulesDirty}
++                    onChange={e=>{const id=e.target.value;void runTask(()=>loadGuideline(id))}}>
++                    <option value="">Upload a new guideline</option>
++                    {specId&&!selectedGuide&&<option value={specId}>Current interpretation</option>}
++                    {library.map(item=><option key={item.spec_id} value={item.spec_id}>
++                      {[item.source_name,item.project,item.field_count+' fields',item.created_at+' UTC',item.review_required?'Review needed':''].filter(Boolean).join(' · ')}
++                    </option>)}
++                  </select>
++                </label>
++                <button className="button button-outline" aria-label="Refresh saved guidelines" disabled={loading} onClick={()=>void refreshLibrary()}><RefreshCw size={15}/></button>
++              </div>
++              {libraryError&&<div className="validation-note">{libraryError}</div>}
++              {spec?<div className="file-row">
++                <div className="file-type-icon"><BookOpenText size={20}/></div>
++                <div className="file-copy"><b>{selectedGuide?.source_name||'Saved guideline'}</b>
++                  <span>{[spec.selected_project_specification,spec.fields.length+' fields', 'Saved on this device'].filter(Boolean).join(' · ')}</span>
++                </div>
++                <button className="button button-quiet" disabled={loading||schemaDraft!==null||rulesDirty} onClick={()=>selectGuideline(null)}>New guideline</button>
++              </div>:<div className="file-row">
+                 <div className="file-type-icon"><FileText size={20}/></div>
+                 <div className="file-copy"><b>{guide ? guide.name : 'Extraction guideline'}</b><span>{guide ? `${formatBytes(guide.size)} · ${guidelineJob?'Selected':'Ready to interpret'}` : guidelinePaused?'Saved on this device':`PDF, DOCX, TXT, JSON or XLSX · up to ${settings?.max_guideline_mb||500} MB`}</span></div>
+                 <label className="button button-quiet" htmlFor="guideline-file">{guide?'Replace':'Choose file'}</label>
+-                <input id="guideline-file" className="sr-only" type="file" accept=".pdf,.docx,.txt,.md,.json,.xlsx" onChange={e=>{if(e.target.files?.[0])selectGuideline(e.target.files[0]);e.target.value=''}}/>
+-                {guide&&<button className="icon-button subtle" onClick={()=>selectGuideline(null)} aria-label="Remove guideline"><X size={16}/></button>}
+-              </div>
++                <input disabled={loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'} id="guideline-file" className="sr-only" type="file" accept=".pdf,.docx,.txt,.md,.json,.xlsx" onChange={e=>{if(e.target.files?.[0])selectGuideline(e.target.files[0]);e.target.value=''}}/>
++                {guide&&<button disabled={loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'} className="icon-button subtle" onClick={()=>selectGuideline(null)} aria-label="Remove guideline"><X size={16}/></button>}
++              </div>}
+               {tooLargeGuide&&<div className="validation-note"><AlertCircle size={15}/>Guideline exceeds {settings?.max_guideline_mb} MB.</div>}
+               {guidelineJob&&<div className="guideline-progress" aria-live="polite">
+                 <div className="progress-caption"><b>{{queued:'Queued',processing:'Running',paused:'Paused',ready:'Completed',ready_with_warnings:'Completed with warnings',failed:'Failed',cancelled:'Cancelled',awaiting_selection:'Awaiting selection'}[guidelineJob.status] || 'Uploading'} · {guidelineJob.status==='failed'?guidelineJob.error:guidelineJob.detail}</b><span>{guidelineJob.percent}%</span></div>
+@@ -456,45 +601,59 @@
+                 {guidelinePaused&&<div className="validation-note" role="alert"><AlertCircle size={15}/>{guidelineJob.error} {guidelineJob.quota_exhausted?'Resume when quota is available.':'Resume to retry. Changing models starts a separate interpretation.'}</div>}
+               </div>}
+               {guidelineJob?.status==='awaiting_selection'&&<div className="inline-actions"><label className="setting-label">Applicable project specification<select aria-label="Applicable project specification" value={projectChoice} onChange={e=>setProjectChoice(e.target.value)}><option value="">Choose a specification</option>{guidelineJob.project_ids?.map(id=><option key={id} value={id}>{id}</option>)}</select></label><button className="button button-primary" disabled={!projectChoice||loading||!externalConsent} onClick={()=>void runTask(chooseGuidelineProject)}>Use selected specification</button></div>}
+-              <div className="inline-actions">
++              {!spec&&<div className="inline-actions">
+                 {guidelinePaused
+                   ? <button className="button button-outline" disabled={loading} onClick={()=>void runTask(resumeGuideline)}><RefreshCw size={15}/> Resume from saved sections</button>
+                   : <button className="button button-outline" onClick={()=>void runTask(interpretGuidelines)} disabled={schemaDraft!==null||!externalConsent||loading||guidelineRunning||guidelineJob?.status==='awaiting_selection'||!guide||tooLargeGuide}><Sparkles size={15}/>{guidelineRunning?'Interpreting…':'Interpret guidelines'}</button>}
+                 <span className="micro-copy"><LockKeyhole size={13}/> {!guide&&!guidelineJob?'Select a guideline to begin.':!externalConsent?'Confirm cloud authorization below.':'Completed sections are saved locally'}</span>
+-              </div>
++              </div>}
+               <label className="fallback-toggle consent-toggle"><input type="checkbox" checked={externalConsent} onChange={e=>setExternalConsent(e.target.checked)}/><span><b>Authorize cloud processing for this batch</b><small>I confirm this contains no confidential or sensitive personal data, and is public or synthetic. I checked the enabled provider's data terms.</small></span></label>
+               {spec&&<div className="schema-preview">
+                 {spec.inspection_warnings?.map((warning,index)=><p key={index} className="validation-note">{warning}</p>)}
+                 {!!(spec.ambiguities as string[] | undefined)?.length&&<div className="validation-note"><AlertCircle size={15}/><span>Conflicting guideline instructions: {(spec.ambiguities as string[]).join(' ')}</span></div>}
+                 {guidelineCoverage&&<details className="more-fields"><summary>Guideline coverage: {guidelineCoverage.complete?'complete':'review required'}</summary><div className="detail-grid"><div><span>Worksheets read</span><b>{guidelineCoverage.worksheets_interpreted??0}/{guidelineCoverage.worksheets_discovered??0}</b></div><div><span>Unique images analyzed</span><b>{guidelineCoverage.images_analyzed??0}/{guidelineCoverage.unique_images_discovered??0}</b></div><div><span>Visual placements</span><b>{guidelineCoverage.image_placements??0}</b></div><div><span>Repeated placements reused</span><b>{guidelineCoverage.images_reused??0}</b></div></div>{guidelineCoverage.images_excluded?.map((item,index)=><p key={`${item.media}-${index}`}>Excluded {item.media}: {item.reason}</p>)}{guidelineCoverage.unresolved_visuals?.map((item,index)=><p key={`visual-${index}`}>Unresolved visual: {item}</p>)}{guidelineCoverage.unresolved_project_sections?.map((item,index)=><p key={`project-${index}`}>Project ambiguity: {item}</p>)}</details>}
+                 <div className="schema-title"><div><BadgeCheck size={16}/><b>{spec.fields.length} fields detected</b><span> · inline schema preview</span></div><details><summary>Rules</summary><p>{spec.rules?.join(' · ') || spec.language_policy}</p></details></div>
+-                <div className="field-list">{spec.fields.slice(0,7).map((field,index)=><div className="field-row" key={`${field.name}-${index}`}><span className="field-name">{field.name}</span><span className="field-type">{field.type}</span><span className="required-mark">{field.required?'Required':'Optional'}</span>{templateInfo&&<select disabled={schemaDraft!==null} aria-label={`Output column for ${field.name}`} value={field.output_column||''} onChange={e=>setSpec({...spec,fields:spec.fields.map((old,i)=>i===index?{...old,skip_output:!e.target.value,output_column:e.target.value||null}:old)})}><option value="">Unmapped</option>{previewHeaders.map(item=><option key={item.value} value={item.value}>{item.label}</option>)}</select>}</div>)}</div>
+-                {spec.fields.length>7&&<details className="more-fields"><summary>Show {spec.fields.length-7} more fields</summary>{spec.fields.slice(7).map((field,index)=><div className="field-row" key={`${field.name}-more-${index}`}><span className="field-name">{field.name}</span><span className="field-type">{field.type}</span><span className="required-mark">{field.required?'Required':'Optional'}</span>{templateInfo&&<select disabled={schemaDraft!==null} aria-label={`Output column for ${field.name}`} value={field.output_column||''} onChange={e=>setSpec({...spec,fields:spec.fields.map((old,i)=>i===index+7?{...old,skip_output:!e.target.value,output_column:e.target.value||null}:old)})}><option value="">Unmapped</option>{previewHeaders.map(item=><option key={item.value} value={item.value}>{item.label}</option>)}</select>}</div>)}</details>}
++                <div className="field-list">{spec.fields.slice(0,7).map(fieldRow)}</div>
++                {spec.fields.length>7&&<details className="more-fields"><summary>Show {spec.fields.length-7} more fields</summary>
++                  {spec.fields.slice(7).map((field,index)=>fieldRow(field,index+7))}
++                </details>}
++                {reviewRequired&&<label className="fallback-toggle"><input type="checkbox" checked={reviewed} onChange={e=>setReviewed(e.target.checked)}/>
++                  <span><b>I reviewed the coverage warnings and confirmed the applicable rules.</b><small>Correct any conflicting instructions before extraction.</small></span></label>}
++                {templateInfo&&<div className="mapping-summary">
++                  <b>{mappedColumns.length} of {spec.fields.length} fields mapped</b>
++                  {missingOptional.length>0&&<label className="fallback-toggle"><input type="checkbox" checked={omitOptional} onChange={e=>setOmitOptional(e.target.checked)}/>
++                    <span><b>Omit {missingOptional.length} unmapped optional fields from this Excel file</b><small>{missingOptional.map(f=>f.name).join(', ')}</small></span></label>}
++                  {mappingProblem&&<div className="validation-note">{mappingProblem}</div>}
++                </div>}
+                 <details className="advanced-schema">
+                   <summary>Advanced schema</summary>
+                   <label className="setting-label">Join consecutive pages by a unique record identifier
+-                    <select disabled={schemaDraft!==null} value={spec.adjacent_record_key||''} onChange={e=>setSpec({...spec,adjacent_record_key:e.target.value||null})}>
++                    <select disabled={schemaDraft!==null} value={spec.adjacent_record_key||''} onChange={e=>{setRulesDirty(true);setSpec({...spec,adjacent_record_key:e.target.value||null})}}>
+                       <option value="">Keep records separate</option>
+                       {spec.fields.map(field=><option key={field.name} value={field.name}>{field.name}</option>)}
+                     </select>
+                   </label>
+-                  <label className="fallback-toggle"><input type="checkbox" disabled={schemaDraft!==null} checked={!!spec.allow_empty_records} onChange={e=>setSpec({...spec,allow_empty_records:e.target.checked})}/>
++                  <label className="fallback-toggle"><input type="checkbox" disabled={schemaDraft!==null} checked={!!spec.allow_empty_records} onChange={e=>{setRulesDirty(true);setSpec({...spec,allow_empty_records:e.target.checked})}}/>
+                     Treat an empty records list as a non-keyable page</label>
+                   <p>Enable these options only when required by the guideline. Add exact local replacements under dictionaries, grouped by field name.</p>
+                   <textarea aria-label="Extraction specification JSON" value={schemaDraft??JSON.stringify(spec,null,2)} onChange={e=>setSchemaDraft(e.target.value)}/>
+                   {schemaDraft!==null&&<button className="text-button" onClick={()=>setSchemaDraft(null)}>Discard edits</button>}
+                 </details>
+-                <button className="text-button" onClick={()=>void runTask(async()=>{await persistSpec();setMessage('Approved schema and mappings saved.')})}><Check size={14}/> Save schema corrections</button>
++                {(rulesDirty||schemaDraft!==null)&&<div className="inline-actions">
++                  <button disabled={loading} className="text-button" onClick={()=>void runTask(async()=>{await persistSpec();setMessage('Guideline corrections saved for future batches. Recheck template mappings.')})}><Check size={14}/> Save schema corrections</button>
++                  {rulesDirty&&<button className="text-button" disabled={loading} onClick={()=>void runTask(()=>loadGuideline(specId))}>Revert to saved rules</button>}
++                </div>}
+               </div>}
+             </section>
+ 
+             <section className="panel workflow-panel">
+               <div className="panel-heading"><div className="step-badge">02</div><div><h2>Workbook and documents</h2><p>Add a client template and select scans to process.</p></div><span className="optional-tag">STEP 2</span></div>
++              {spec&&batchId&&uploadBatchId===batchId&&batch&&batch.batch_id===batchId&&['complete','partial','cancelled'].includes(batch.status)&&<button type="button" className="text-button next-batch" disabled={loading} onClick={prepareNextBatch}>New batch with this guideline</button>}
+               <div className="template-row">
+                 <div className="template-icon"><FileSpreadsheet size={19}/></div><div className="file-copy"><b>{template?.name||'Excel template'}</b><span>{templateInfo?`${templateInfo.sheets.length} worksheet(s) inspected`:template?'Ready to inspect':`Optional · XLSX up to ${settings?.max_template_mb||100} MB`}</span></div>
+-                <label className="button button-quiet" htmlFor="template-file">{template?'Replace':'Add template'}</label><input id="template-file" className="sr-only" type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]||null;setTemplate(f);setUploadBatchId('');setTemplateInfo(null);if(f&&settings&&f.size>settings.max_template_mb*1024*1024)setError(`Excel template exceeds ${settings.max_template_mb} MB.`)}}/>
+-              {template&&<button aria-label="Remove template" className="icon-button subtle" onClick={()=>{setTemplate(null);setUploadBatchId('');setTemplateInfo(null);setSpec(old=>old?{...old,fields:old.fields.map(f=>({...f,skip_output:false,output_column:null}))}:old)}}><X size={16}/></button>}
+-              {tooLargeTemplate&&<div className="validation-note">Template exceeds {settings?.max_template_mb} MB.</div>}{template&&<button className="button button-outline small" onClick={()=>void runTask(inspectTemplate)} disabled={loading||!specId||tooLargeTemplate||schemaDraft!==null}>Suggest mappings</button>}
++                <label className="button button-quiet" htmlFor="template-file">{template?'Replace':'Add template'}</label><input id="template-file" disabled={loading} className="sr-only" type="file" accept=".xlsx" onChange={e=>{const f=e.target.files?.[0]||null;setTemplate(f);resetMappings();e.target.value='';if(f&&settings&&f.size>settings.max_template_mb*1024*1024)setError(`Excel template exceeds ${settings.max_template_mb} MB.`)}}/>
++              {template&&<button aria-label="Remove template" disabled={loading} className="icon-button subtle" onClick={()=>{setTemplate(null);resetMappings()}}><X size={16}/></button>}
++              {tooLargeTemplate&&<div className="validation-note">Template exceeds {settings?.max_template_mb} MB.</div>}{template&&<button className="button button-outline small" onClick={()=>void runTask(inspectTemplate)} disabled={loading||!specId||tooLargeTemplate||schemaDraft!==null||rulesDirty}>Suggest mappings</button>}
+               </div>
+               <div className={`drop-zone ${dragging?'drop-zone-active':''}`} onDragOver={event=>{event.preventDefault();setDragging(true)}} onDragLeave={()=>setDragging(false)} onDrop={onDrop}>
+                 <div className="upload-icon"><Upload size={21}/></div><div><b>Drop document scans here</b><span>JPG/PNG/WEBP/TIFF up to {settings?.max_image_mb||100} MB; PDF up to {settings?.max_pdf_mb||250} MB · {settings?.max_batch_files||2000} files / {settings?.max_batch_mb||20480} MB total</span></div>
+--- a/frontend/src/App.test.tsx
++++ b/frontend/src/App.test.tsx
+@@ -196,3 +196,66 @@
+     expect(sessionStorage.getItem('historical-ai-guideline-job')).toBeNull()
+   })
+ })
++
++describe('saved guidelines',()=>{
++  it('loads completed rules locally, guards the required fields, and scopes mappings to a new batch',async()=>{
++    const posts:string[]=[]
++    const submitted:FormData[]=[]
++    const guidelines=[
++      {spec_id:'first',source_name:'Guide.xlsx',project:'DEMO_042',field_count:3,created_at:'2026-01-01 12:00:00'},
++      {spec_id:'second',source_name:'Guide.xlsx',project:'DEMO_036',field_count:3,created_at:'2026-01-02 12:00:00'}
++    ]
++    vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
++      const path=String(input)
++      if(init?.method)posts.push(path)
++      if(path==='/api/settings')return Response.json({...emptySettings,api_key_configured:true})
++      if(path==='/api/guidelines')return Response.json({guidelines})
++      const saved=guidelines.find(g=>path==='/api/guidelines/'+g.spec_id)
++      if(saved)return Response.json({...saved,revision:'approved',review_required:saved.spec_id==='first',
++        spec:{rules:['Transcribe both values.'],selected_project_specification:saved.project,
++          fields:[{name:'DocType',required:true,type:'string'},{name:'Doctype',required:true,type:'string'},
++            {name:'Note',required:false,type:'string'}]}})
++      if(path==='/api/templates/inspect')return Response.json({template:{sheets:[{name:'Out',headers:['DocType','Doctype']}]},
++        template_sha256:'workbook',suggested_mappings:[{field:'DocType',column:'Out!DocType'},{field:'Doctype',column:null},{field:'Note',column:null}]})
++      if(path==='/api/batches/init'){
++        submitted.push(init!.body as FormData)
++        return Response.json({detail:'Controlled end of test'},{status:422})
++      }
++      return Response.json({},{status:404})
++    }))
++    render(<App/>)
++    const selector=screen.getByRole('combobox',{name:'Saved guidelines'})
++    await screen.findByRole('option',{name:/Guide.xlsx.*DEMO_042/})
++    fireEvent.change(selector,{target:{value:'first'}})
++    await screen.findByText('3 fields detected')
++    expect(posts).toEqual([])
++    expect(screen.queryByRole('button',{name:'Interpret guidelines'})).not.toBeInTheDocument()
++    fireEvent.click(screen.getByLabelText(/Authorize cloud processing for this batch/i))
++    fireEvent.change(document.getElementById('template-file')!,{target:{files:[new File(['template'],'output.xlsx')]}})
++    fireEvent.click(screen.getByRole('button',{name:'Suggest mappings'}))
++    const second=await screen.findByRole('combobox',{name:'Output column for Doctype'})
++    fireEvent.change(document.querySelector('input[type="file"][multiple]')!,{target:{files:[new File(['x'],'001.png')]}})
++    const start=screen.getByRole('button',{name:'Start extraction'})
++    expect(start).toBeDisabled()
++    fireEvent.click(screen.getByLabelText(/reviewed the coverage warnings/i))
++    expect(start).toBeDisabled()
++    fireEvent.change(second,{target:{value:'Out!DocType'}})
++    expect(start).toBeDisabled()
++    fireEvent.change(second,{target:{value:'Out!Doctype'}})
++    expect(start).toBeDisabled()
++    fireEvent.click(screen.getByLabelText(/Omit 1 unmapped optional/i))
++    expect(start).toBeEnabled()
++    fireEvent.click(start)
++    await screen.findByText('Controlled end of test')
++    expect(posts).toEqual(['/api/templates/inspect','/api/batches/init'])
++    expect(submitted[0].get('guideline_revision')).toBe('approved')
++    expect(submitted[0].get('template_sha256')).toBe('workbook')
++    expect(JSON.parse(String(submitted[0].get('mappings')))).toEqual([
++      {field:'DocType',column:'Out!DocType'},{field:'Doctype',column:'Out!Doctype'},{field:'Note',column:null}])
++    fireEvent.change(selector,{target:{value:'second'}})
++    await waitFor(()=>expect(selector).toHaveValue('second'))
++    expect(screen.queryByRole('combobox',{name:'Output column for Doctype'})).not.toBeInTheDocument()
++    expect(screen.getByLabelText(/Authorize cloud processing for this batch/i)).not.toBeChecked()
++    expect(start).toBeDisabled()
++  })
++})
+--- a/frontend/src/style.css
++++ b/frontend/src/style.css
+@@ -324,3 +324,11 @@
+ @media (prefers-reduced-motion: reduce) {
+   *,*::before,*::after { scroll-behavior:auto!important; animation-duration:.01ms!important; animation-iteration-count:1!important; transition-duration:.01ms!important; }
+ }
++
++.saved-picker { display:flex; gap:8px; align-items:flex-end; margin-bottom:12px; }
++.saved-picker .setting-label { flex:1; min-width:0; margin:0; font-size:12px; }
++.saved-picker select { text-overflow:ellipsis; }
++.saved-picker .button { height:36px; padding:0 11px; }
++.mapping-summary { color:var(--teal); font-size:11px; margin-top:12px; }
++.mapping-summary small { overflow-wrap:anywhere; }
++.next-batch { margin-bottom:12px; }

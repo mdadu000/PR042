@@ -8,14 +8,13 @@ Historical Document AI Lite is a local-first extraction pipeline. It interprets 
 - Node.js 20 or newer
 - At least one provider key for cloud interpretation and extraction (NVIDIA, Gemini, or Groq)
 
-From PowerShell:
+From PowerShell at the repository root:
 
 ```powershell
-cd "C:\Users\Onaiza Khan\OneDrive\Desktop\app yag\AI"
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 notepad .env
 ```
 
@@ -27,7 +26,9 @@ Start both local services in one PowerShell command (first run creates/installs 
 .\start.ps1
 ```
 
-Open the dashboard URL printed by the script (port 5173, or 5174 if 5173 is already occupied). Stop both services with ` .\stop.ps1`. Logs are written under ignored `storage\logs`.
+Open the dashboard URL printed by the script (port 5173, or 5174 if 5173 is already occupied). Stop both services with `.\stop.ps1`. Wait for running work to finish first. The startup script selects the first available API port from 8000 through 8010, configures the Vite proxy, and checks API health through the dashboard proxy. Logs are written under ignored `storage\logs`.
+
+The saved-guideline dashboard update is staged in `updates/saved-guidelines.patch` to avoid reloading an active session. The next clean launch with `.\start.ps1` uses Git for Windows to check and apply it once before launching Vite. It aborts on conflicting edits. Use the launcher once before switching to manual development.
 
 For manual development, start the backend in one PowerShell window:
 
@@ -47,19 +48,32 @@ The frontend dev server is bound to loopback and proxies `/api` to the local Fas
 
 ## Batch workflow
 
-1. Upload one guideline file (PDF, DOCX, TXT, MD, JSON, or XLSX). Text, tables and structured values are read locally. Scanned PDF pages are included in the cloud interpretation request only after explicit consent.
-2. Review and correct the domain-neutral schema, required fields, rules and output column mappings. Guideline interpretation is cached by file checksum and is not repeated for each document.
-3. Optionally inspect an XLSX template. Worksheet names, header rows, columns and simple formatting are kept; field-to-column suggestions can be edited before processing.
+1. In **Client instructions**, choose a completed interpretation from **Saved guidelines** or upload one new guideline file (PDF, DOCX, TXT, MD, JSON, or XLSX). Selecting saved rules uses local SQLite only. No file upload or model call is needed to select them. Text, tables and structured values are read locally. PDF guidelines use the text layer. For a scan without selectable text supply an OCR transcript or an XLSX containing examples. Select the relevant project when prompted.
+2. Check the filename, project and field list. Completed interpretations appear automatically, including those made before the picker was introduced. Partial section checkpoints cannot be used for extraction. Check any coverage warnings. **Save schema corrections** updates the reusable rules for future batches. Existing batches retain their own snapshots.
+3. Choose the XLSX output template and click **Suggest mappings**. Check every required field has a distinct column. Explicitly confirm any optional fields you want to omit. The server checks the saved rule revision, workbook fingerprint and case-sensitive headers before processing. Template changes apply only to the new batch. Without a template the standard workbook uses the saved fields.
 4. Select up to 2,000 JPG/JPEG/PNG/WEBP/TIFF/PDF files (100 MB per image, 250 MB per PDF, 20 GB per batch). Uploads are streamed file-by-file to local storage, with up to three concurrent transfers and a 10 GB free-space reserve. SHA-256 checks skip already-uploaded source files when resuming a batch. PDFs and multipage TIFFs become independently tracked pages while originals remain stored.
-5. Follow batch and per-page status, cancel queued work or retry failed items. Completed records are persisted immediately and can be downloaded while the batch is still running.
+5. Confirm cloud authorization for eligible documents and click **Start extraction**. Follow page status, cancel queued work or retry failed items. Completed records are persisted immediately and can be downloaded while the batch is still running. **New batch with this guideline** keeps the current rules and resets the document selection and workbook. Earlier results remain in **Batch history**.
+
+Saved guidelines are local to this installation and persist across restarts. Re-uploading a file uses a separate interpretation cache keyed by checksum, project, interpretation version, models and token settings. Reuse the picker to avoid interpretation even when your extraction provider has changed. The provider still receives the applicable rules with each page after authorization. The app validates record keys and types and flags missing required values. Human review is still needed for accuracy and judgment-based rules.
 
 Document images are sent to the selected provider as private base64 data (or inline binary through Google's SDK); no public image URLs are created. Source content is treated as untrusted data. Responses are checked against dynamically generated Pydantic models, required missing fields trigger selective fallback handling, and unresolved records are retained with issue details. Records and evidence snippets include source filename and page internally. AI output is marked **Unverified**; the app makes no human-verification claim.
 
+### Optional client rules
+
+Use **Advanced schema** to review the rules. Save changes before starting. The default keeps pages separate and flags a response without records for review.
+
+- Select a unique record identifier only if the client explicitly permits combining the last record of one page and the first of the next. This enables ordered uploads. Identical, nonempty string keys can combine complementary values. Conflicts retain both records and appear in Issues. Original page results and evidence remain in SQLite.
+- Enable the empty-list option only when a valid empty list means a non-keyable page. The default flags empty results for review. Structured filename exclusions are applied locally before image inference.
+- To apply exact client-approved substitutions, set `dictionaries` in the schema JSON, for example `{"event_commune":{"St. Étienne":"Saint-Étienne"}}`. These are local, case-sensitive lookups on top-level strings. The original is retained under `_original_values`. Never use a dictionary to guess illegible information.
+- Classification, relationships, date conventions and calendar conversions depend on explicit rules and model interpretation. Review all ambiguities before relying on them. Only optional fields can be left unmapped after confirmation. Use **Partial Excel** when pages are pending, failed, cancelled or unresolved.
+
 ## Provider and resource configuration
 
-Copy `.env.example` to `backend/.env`; place secrets there and restart the backend. NVIDIA uses `https://integrate.api.nvidia.com/v1`; Gemini uses Google's official `google-genai` SDK; Groq uses `https://api.groq.com/openai/v1`. Gemini and Groq are disabled until explicitly enabled. Confirm model access, account billing, and data terms first. `AI_PROVIDER=auto` selects the first enabled provider with a key in `AI_PROVIDER_ORDER`. `AI_PRIMARY_MODEL=provider:model-id` pins an explicit candidate. Model candidates and enabled state appear in settings, but configured credentials are not represented as endpoint-verified access.
+The backend reads the root `.env`. Dashboard choices in SQLite take precedence over corresponding routing defaults. Credentials stay in the environment. Configure Gemini and Groq explicitly before use. Automatic selection prefers candidates with a passing vision test in `storage/provider-checks.jsonl`, then untested enabled candidates in `AI_PROVIDER_ORDER`. Failed vision checks are excluded from automatic selection. A text test alone cannot demonstrate image access. An explicit `provider:model-id` selection pins a model. Restart after refreshing the diagnostic file.
 
-Primary processing sends one page to one selected vision model. Automatic fallback is off by default. If explicitly enabled, it may invoke the configured NVIDIA fallback only after a retriable primary failure or invalid/unresolved output; quota, authentication, permission and missing-model failures do not trigger a second provider call. Provider throttling pauses work while preserving completed records. Retry-After and bounded exponential backoff with jitter apply to transient errors. Requests per minute, request timeout, retry count, semaphore concurrency, batch file and byte ceilings, image dimension/pixel ceilings, and token limits are configurable. RPM controls are application-local; daily and token quotas are not independently enforced because provider account limits vary and are not exposed consistently. Usage and latency are stored only when returned by providers.
+The December acceptance run selected Groq Qwen for pages and embedded examples, GPT-OSS 120B for text and Gemini Flash Lite as an optional fallback. Automatic fallback is off. Each page starts with one model. When separately authorized, a second model may be used for failed, malformed or unresolved output. Quota, access, authentication and missing-model errors do not cross-route. Check the failed page and use **Resume queue** after service or quota recovery.
+
+The global rate and concurrency settings are ceilings. Gemini and Groq also enforce their respective `*_REQUESTS_PER_MINUTE`, `*_MAX_CONCURRENCY` and `*_MAX_TOKENS` settings. These limits apply per running backend. Account token-per-minute, daily and billing limits are determined externally. Responses with usage are recorded in SQLite. Retries and provider failures without usage may not be reflected there.
 
 The settings panel exposes provider/model candidates and usage from responses. A configured key means only that a value exists locally; use the explicit text connection test and synthetic image smoke tests to verify access. The provider panel does not claim live quota availability unless a provider returns it (currently no adapter exposes such a quota endpoint).
 
@@ -75,9 +89,13 @@ The database is `storage/app.sqlite3`; originals and rendered pages live under `
 
 ## Large client guidelines
 
-Guidelines are capped at 500 MB, Excel templates at 100 MB. Guideline uploads are written in chunks to `storage/tmp_uploads`; a checksum-keyed original is preserved in `storage/guidelines/originals`. XLSX worksheets and shared strings are read with bounded XML parsing. ZIP expansion defaults to 4 GB, XML parts to 512 MB, text to 500,000 characters, and embedded examples to 40 images / 20 MB each / 250 MB total. Unsafe archive paths, encryption, duplicates, extreme compression ratios, malformed packages, oversized pixels and insufficient disk reserve are rejected. Adjust these limits in `.env` only when the machine has enough storage and memory.
+Guidelines are capped at 500 MB, Excel templates at 100 MB. Guideline uploads are written in chunks to `storage/tmp_uploads`; a checksum-keyed original is preserved in `storage/guidelines/originals`. XLSX worksheets and shared strings are read with bounded XML parsing. ZIP expansion defaults to 4 GB, XML parts to 512 MB, text to 500,000 characters, and embedded examples to 250 unique images, 2,000 placements, 20 MB each and 500 MB total. Unsafe archive paths, encryption, duplicates, extreme compression ratios, malformed packages, oversized pixels and insufficient disk reserve are rejected. Adjust these limits in `.env` only when the machine has enough storage and memory.
 
-Text is split into bounded interpretation requests and merged into one generic schema; visual examples are sent individually with nearby worksheet text. A checksum plus interpretation-version cache avoids repeating provider calls. The dashboard shows upload and processing stages and supports cancellation. The full original workbook is never uploaded to an AI provider. Cloud interpretation still requires the in-app explicit consent and must only be used for public/synthetic or otherwise authorized, non-confidential data. XLSX comments, custom XML and drawing text-box contents are currently reported as inspection warnings and should be checked in the preserved original.
+Text is split into bounded interpretation requests and merged into one generic schema; visual examples are sent individually with nearby worksheet text. Validated parts are saved. After a compact retry, a long malformed or truncated section can be split near a line boundary to a depth of two. Progress and saved parts appear in the job details. The dashboard shows upload and processing stages and supports cancellation. The full original workbook is never uploaded to an AI provider. Cloud interpretation still requires the in-app explicit consent and must only be used for public/synthetic or otherwise authorized, non-confidential data. Standard XLSX comments and drawing text are read separately. Check arrow placement, threaded comments, custom XML and any unresolved visuals in the preserved original.
+
+Guideline requests use `MAX_COMPLETION_TOKENS` (default 8,192). For NVIDIA Qwen4-35B-A3B, the app disables thinking during guideline interpretation to reserve the output budget for JSON. If a response is cut short, empty or invalid, the app asks the same model for a compact answer once when `MAX_RETRIES` is positive. This extra request counts toward provider usage. Only validated sections are saved.
+
+If interpretation pauses, use **Resume from saved sections** to reuse the upload and completed work. The job stays available while the backend is running. After a backend restart, select the same file and project again to reuse the sections saved in SQLite.
 
 XLSX templates with formulas or external workbook links are rejected; external hyperlinks are removed. AI/user strings beginning with formula trigger characters are escaped before writing. The generated workbook is authored with openpyxl and preserves Unicode, historical date text, and string identifiers such as values with leading zeroes. Template sheets, headers and supported cell styling are retained.
 
@@ -91,7 +109,15 @@ Run backend checks from the project root:
 .\.venv\Scripts\python.exe -m pytest backend\tests -q
 ```
 
-Build the frontend with `cd frontend; npm.cmd ci; npm.cmd run build`.
+Run `npm.cmd test` and `npm.cmd run build` inside `frontend`. The build includes TypeScript checks.
+
+[Acceptance results and limitations](APPLICATION_ACCEPTANCE_REPORT.md) cover the live tests. With the app running on port 5173 and the local acceptance state still present, re-download and check the synthetic results without new inference.
+
+```powershell
+.\.venv\Scripts\python.exe benchmarks\live_acceptance.py --verify "$HOME\Downloads\excelformat.xlsx" --illustrated
+```
+
+The explicit `--live` modes of `benchmarks/check_providers.py` and `benchmarks/live_acceptance.py` send synthetic data externally and may incur charges. They are never part of startup.
 
 To reproduce the no-inference local ingestion benchmark:
 
@@ -103,4 +129,4 @@ To reproduce the no-inference local ingestion benchmark:
 
 The synthetic fixture manifest contains invented multilingual expected values, script-font imitations (not genuine handwriting), a low-contrast image, and a two-record page. Bulk measurements keep the inference worker paused and make zero provider calls. They measure local validation, decoding, file writes and SQLite enqueueing only; they do not predict real model accuracy or API throughput.
 
-The worker handles records independently per image/page. It supports multiple extracted records from one image and nested/repeating JSON fields, but does not yet link a logical record spread over multiple unrelated images. There is no handwriting deskew/crop review UI. User-uploaded files can be reselected after interruption; already-uploaded files are filtered by checksum, but partial bytes for the currently interrupted file must be sent again. In-flight provider calls finish before cancellation takes effect. Application access is intended for a single local user on loopback and does not implement multi-user login.
+The worker supports multiple records per page and nested or repeating JSON fields. The optional adjacent-page rule requires a shared unique identifier. It cannot infer arbitrary links across unrelated scans. There is no handwriting deskew/crop review UI. User-uploaded files can be reselected after interruption; already-uploaded files are filtered by checksum, but partial bytes for the currently interrupted file must be sent again. In-flight provider calls finish before cancellation takes effect. Application access is intended for a single local user on loopback and does not implement multi-user login.

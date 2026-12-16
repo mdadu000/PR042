@@ -13,7 +13,7 @@ beforeEach(() => {
   vi.stubGlobal('localStorage',{getItem:vi.fn(()=>null),setItem:vi.fn(),removeItem:vi.fn(),clear:vi.fn()})
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(emptySettings), {status:200,headers:{'Content-Type':'application/json'}})))
 })
-afterEach(() => { cleanup();vi.unstubAllGlobals() })
+afterEach(() => { cleanup();sessionStorage.clear();vi.unstubAllGlobals() })
 
 describe('single dashboard shell', () => {
   it('shows the automatic workflow and a real empty progress state', async () => {
@@ -33,7 +33,96 @@ describe('single dashboard shell', () => {
   })
 })
 
+describe('batch controls',()=>{
+  it('uses a single API prefix for cancellation, retry and resume',async()=>{
+    vi.mocked(localStorage.getItem).mockReturnValue('saved')
+    const base='/api/batches/saved'
+    let status='processing'
+    const posts:string[]=[]
+    vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
+      if(init?.method==='POST'){
+        posts.push(String(input))
+        status=String(input).endsWith('/cancel')?'cancelled':'processing'
+        return Response.json({})
+      }
+      if(input==='/api/settings')return Response.json(emptySettings)
+      if(input===base+'/results')return Response.json({rows:[],verified:false})
+      if(input===base)return Response.json({batch_id:'saved',status,total:2,elapsed_seconds:12,documents:[
+        {id:'doc',source_name:'001.png',status:'failed',attempts:1,error:'Provider timed out.'}],
+        counts:{failed:1,queued:status==='processing'?1:0,processing:0,unresolved:0,complete:0,cancelled:status==='cancelled'?1:0}})
+      return Response.json({},{status:404})
+    }))
+    render(<App/>)
+    fireEvent.click(await screen.findByRole('button',{name:'Cancel queued work'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Resume cancelled pages'}))
+    await screen.findByRole('button',{name:'Cancel queued work'})
+    fireEvent.click(screen.getByRole('button',{name:'Retry unsuccessful files'}))
+    await waitFor(()=>expect(posts).toEqual([base+'/cancel',base+'/resume',base+'/retry']))
+    expect(screen.getByRole('button',{name:'Completed Excel'})).toBeDisabled()
+  })
+})
+
 describe('guideline project selection job identity',()=>{
+  it('allows the same file to be retried after an interrupted upload',async()=>{
+    class InterruptedUpload {
+      upload={onprogress:(_event:Partial<ProgressEvent>)=>{}}
+      onerror=()=>{}
+      open(){}
+      send(){
+        this.upload.onprogress({lengthComputable:true,loaded:1,total:2})
+        queueMicrotask(()=>this.onerror())
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest',InterruptedUpload)
+    render(<App/>)
+    fireEvent.change(document.getElementById('guideline-file')!,{target:{files:[new File(['rules'],'guide.txt')]}})
+    fireEvent.click(screen.getByLabelText(/Authorize cloud processing for this batch/i))
+    fireEvent.click(screen.getByRole('button',{name:'Interpret guidelines'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Guideline upload failed')
+    expect(screen.getByRole('button',{name:'Interpret guidelines'})).toBeEnabled()
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+  })
+
+  it('shows a paused model response inline and retries the saved job without another upload',async()=>{
+    const path='/api/guidelines/jobs/paused-job'
+    sessionStorage.setItem('historical-ai-guideline-job','paused-job')
+    let retries=0
+    vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
+      if(input==='/api/settings')return Response.json(emptySettings)
+      if(input===path+'/retry'&&init?.method==='POST'){
+        retries++
+        return Response.json({status:'queued'})
+      }
+      if(input===path)return Response.json(retries
+        ? {status:'ready',stage:'ready',percent:100,detail:'Guideline interpreted.',spec_id:'saved',spec:{fields:[{name:'Record',type:'string',required:false}],rules:[]}}
+        : {status:'paused',stage:'paused',percent:70,detail:'Interpretation paused.',error:'The model reached its output limit on text section 1.',quota_exhausted:false})
+      return Response.json({}, {status:404})
+    }))
+    render(<App/>)
+    expect(await screen.findByRole('alert')).toHaveTextContent('output limit on text section 1')
+    expect(screen.queryByText(/quota exhausted/i)).not.toBeInTheDocument()
+    const resume=screen.getByRole('button',{name:'Resume from saved sections'})
+    fireEvent.click(resume)
+    expect(await screen.findByText(/Confirm cloud processing before resuming/i)).toBeInTheDocument()
+    expect(retries).toBe(0)
+    fireEvent.click(screen.getByLabelText(/Authorize cloud processing for this batch/i))
+    fireEvent.click(resume)
+    expect(await screen.findByText('1 fields detected')).toBeInTheDocument()
+    expect(retries).toBe(1)
+    expect(sessionStorage.getItem('historical-ai-guideline-job')).toBeNull()
+  })
+
+  it('clears an expired job after a server restart',async()=>{
+    sessionStorage.setItem('historical-ai-guideline-job','expired')
+    vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL)=>input==='/api/settings'
+      ? Response.json(emptySettings)
+      : Response.json({detail:'Guideline processing job not found.'},{status:404})))
+    render(<App/>)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Select the same file and project')
+    expect(sessionStorage.getItem('historical-ai-guideline-job')).toBeNull()
+    expect(screen.queryByText('Interpreting…')).not.toBeInTheDocument()
+  })
+
   it('rejects missing identifiers before constructing an API request',()=>{
     for(const invalid of [undefined,null,'','   ','undefined',' undefined ','null','upload']){
       expect(()=>guidelineJobPath(invalid,'select-project')).toThrow(/identifier is missing or invalid/i)
@@ -51,12 +140,12 @@ describe('guideline project selection job identity',()=>{
       if(url===`/api/guidelines/jobs/${createdId}`){
         const response=selected
           ?{status:'ready',stage:'ready',percent:100,detail:'Guideline interpreted.',spec_id:'spec-ready',cached:false,spec:{fields:[{name:'Nom',type:'string',required:true}],rules:[],multiple_records_per_image:false,nested_and_repeating:false},json_schema:{}}
-          :{status:'awaiting_selection',stage:'awaiting_selection',percent:50,detail:'Choose a specification.',project_ids:['P14_042','P14_036']}
+          :{status:'awaiting_selection',stage:'awaiting_selection',percent:50,detail:'Choose a specification.',project_ids:['DEMO_042','DEMO_036']}
         return new Response(JSON.stringify(response),{status:200,headers:{'Content-Type':'application/json'}})
       }
       if(url===`/api/guidelines/jobs/${createdId}/select-project`&&init?.method==='POST'){
         selectionRequest={url,body:JSON.parse(String(init.body))};selected=true
-        return new Response(JSON.stringify({status:'processing',project_id:'P14_042'}),{status:200,headers:{'Content-Type':'application/json'}})
+        return new Response(JSON.stringify({status:'processing',project_id:'DEMO_042'}),{status:200,headers:{'Content-Type':'application/json'}})
       }
       if(url==='/api/templates/inspect'&&init?.method==='POST')return new Response(JSON.stringify({template:{sheets:[{name:'Records',headers:['Name']} ]},suggested_mappings:[{field:'Nom',column:'Records!Name'}]}),{status:200,headers:{'Content-Type':'application/json'}})
       return new Response(JSON.stringify({detail:`Unexpected request ${url}`}),{status:404,headers:{'Content-Type':'application/json'}})
@@ -76,17 +165,34 @@ describe('guideline project selection job identity',()=>{
     fireEvent.click(await screen.findByLabelText(/Authorize cloud processing for this batch/i))
     fireEvent.click(screen.getByRole('button',{name:'Interpret guidelines'}))
     expect(await screen.findByRole('combobox',{name:'Applicable project specification'})).toBeInTheDocument()
-    fireEvent.change(screen.getByRole('combobox',{name:'Applicable project specification'}),{target:{value:'P14_042'}})
+    fireEvent.change(screen.getByRole('combobox',{name:'Applicable project specification'}),{target:{value:'DEMO_042'}})
     fireEvent.click(screen.getByRole('button',{name:'Use selected specification'}))
     await waitFor(()=>expect(screen.getByText('1 fields detected')).toBeInTheDocument())
-    expect(selectionRequest).toEqual({url:`/api/guidelines/jobs/${createdId}/select-project`,body:{project_id:'P14_042'}})
+    expect(selectionRequest).toEqual({url:`/api/guidelines/jobs/${createdId}/select-project`,body:{project_id:'DEMO_042'}})
     expect(fetchMock.mock.calls.some(([url])=>String(url)===`/api/guidelines/jobs/${createdId}`)).toBe(true)
     fireEvent.change(document.getElementById('template-file') as HTMLInputElement,{target:{files:[new File(['template'],'template.xlsx')]}})
     fireEvent.click(await screen.findByRole('button',{name:'Suggest mappings'}))
     expect(await screen.findByRole('combobox',{name:'Output column for Nom'})).toHaveValue('Records!Name')
     const scans=document.querySelector('input[type="file"][multiple]') as HTMLInputElement
     fireEvent.change(scans,{target:{files:[new File(['scan'],'scan.png',{type:'image/png'})]}})
-    expect(screen.getByRole('button',{name:'Start extraction'})).toBeEnabled()
+    const start=screen.getByRole('button',{name:'Start extraction'})
+    expect(start).toBeEnabled()
+    const consent=screen.getByLabelText(/Authorize cloud processing for this batch/i)
+    fireEvent.click(consent)
+    expect(start).toBeDisabled()
+    fireEvent.click(consent)
+    const mapping=screen.getByRole('combobox',{name:'Output column for Nom'})
+    fireEvent.change(mapping,{target:{value:''}})
+    expect(start).toBeDisabled()
+    fireEvent.change(mapping,{target:{value:'Records!Name'}})
+    expect(start).toBeEnabled()
+    fireEvent.click(screen.getByText('Advanced schema'))
+    const json=screen.getByLabelText('Extraction specification JSON')
+    fireEvent.change(json,{target:{value:'{'}})
+    expect(json).toHaveValue('{')
+    expect(start).toBeDisabled()
+    fireEvent.click(screen.getByText('Discard edits'))
+    expect(start).toBeEnabled()
     expect(sessionStorage.getItem('historical-ai-guideline-job')).toBeNull()
   })
 })

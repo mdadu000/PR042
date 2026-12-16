@@ -155,9 +155,9 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
                 raise ValueError("Workbook contains duplicate archive paths.")
             by_name[name] = info
         if any("comment" in name.lower() or name.lower().startswith("xl/threadedcomments/") for name in by_name):
-            warnings.append("Workbook comments or threaded notes are present and are not yet extracted; inspect those sections in the original workbook.")
+            warnings.append("Check comment placement and threaded replies in the original workbook. Only standard comment text is extracted.")
         if any(name.lower().startswith("xl/drawings/") and name.lower().endswith(".xml") for name in by_name):
-            warnings.append("Drawing text boxes and shape text may not be represented by the embedded-image examples; inspect drawing annotations in the original workbook.")
+            warnings.append("Check arrows and shape placement in the original workbook. Drawing text is read separately from the underlying images.")
         if any(name.lower().startswith("customxml/") for name in by_name):
             warnings.append("Custom XML package parts are present but are not interpreted as guideline instructions.")
 
@@ -200,10 +200,28 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
         # Find image anchors and table/formatting metadata before streaming worksheet rows.
         image_refs: dict[str, list[dict[str, Any]]] = {}
         table_refs: dict[str, list[str]] = {}
+        annotations = {}
+        note_chars = 0
         for name, sheet_part in sheet_parts:
             folder, basename = posixpath.split(sheet_part)
             rel_path = posixpath.join(folder, "_rels", basename + ".rels")
             rels = _relationships(archive, rel_path)
+            notes = annotations[sheet_part] = []
+            for rel in rels.values():
+                comment_path=_resolve(folder,rel)
+                if not re.search(r"/comments?\d*\.xml$|/comments/comment\d+\.xml$",comment_path,re.I):
+                    continue
+                if comment_path not in by_name:
+                    continue
+                with archive.open(comment_path) as stream:
+                    for note in _pruned_ends(stream,{f"{NS_MAIN}comment"}):
+                        addr = note.get("ref","")
+                        value = "".join(t.text or "" for t in note.iter(f"{NS_MAIN}t")).strip()
+                        if value:
+                            note_chars+=len(value)
+                            if note_chars>settings.max_guideline_text_chars:
+                                raise ValueError("Workbook annotation text exceeds the guideline limit.")
+                            notes.append((int(re.sub(r"\D","",addr) or 0), "Comment "+addr, value))
             drawing_ids: list[str] = []
             table_ids: list[str] = []
             with archive.open(sheet_part) as stream:
@@ -229,9 +247,19 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
                         for anchor in _pruned_ends(stream,{f"{NS_DRAW}twoCellAnchor",f"{NS_DRAW}oneCellAnchor",f"{NS_DRAW}absoluteAnchor"}):
                             start=anchor.find(f"{NS_DRAW}from/{NS_DRAW}row")
                             row=int(start.text)+1 if start is not None and start.text else None
+                            for paragraph in anchor.iter(f"{NS_A}p"):
+                                value="".join(part.text or "" for part in paragraph.iter(f"{NS_A}t")).strip()
+                                if value:
+                                    note_chars+=len(value)
+                                    if note_chars>settings.max_guideline_text_chars:
+                                        raise ValueError("Workbook annotation text exceeds the guideline limit.")
+                                    notes.append((row or 0,"Drawing text",value))
                             for blip in anchor.iter(f"{NS_A}blip"):
                                 image_rid=blip.get(f"{NS_REL}embed"); target=draw_rels.get(image_rid or "")
                                 if target: refs.append({"path":_resolve(posixpath.dirname(drawing),target),"row":row})
+                except ValueError as exc:
+                    if note_chars>settings.max_guideline_text_chars: raise
+                    warnings.append(f"Invalid drawing anchor on worksheet '{name}'.")
                 except Exception:
                     warnings.append(f"A drawing on worksheet '{name}' could not be read.")
                     continue
@@ -361,6 +389,15 @@ def inspect_xlsx_guideline(path: Path, work_dir: Path, settings, progress=None) 
                         for rule in element:
                             formulas=[f.text for f in rule.findall(f"{NS_MAIN}formula") if f.text]
                             conditional_notes.append(f"Conditional rule on {sqref}: type={rule.get('type')} operator={rule.get('operator')} formulas={formulas}.")
+            if annotations[sheet_part] and named_exclusion:
+                warnings.append(f"Exclusion sheet annotations on '{sheet_name}' remain local.")
+            elif annotations[sheet_part]:
+                for number,kind,value in annotations[sheet_part]:
+                    note=f"Worksheet: {sheet_name}; row {number}: {kind}={value}"
+                    run_lines.append(note)
+                    for anchor_row in anchor_rows:
+                        if abs(number-anchor_row)<=3:
+                            nearby.setdefault(anchor_row,[]).append(note)
             if run_lines:
                 sections.append("\n".join(run_lines))
             if styled_cells:
