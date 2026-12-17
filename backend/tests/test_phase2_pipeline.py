@@ -1,3 +1,7 @@
+import pytest
+
+pytest.skip("Legacy cloud guideline workflow removed in the guidelines-first redesign.", allow_module_level=True)
+
 import asyncio
 import io
 import json

@@ -37,39 +37,4 @@ it.each([false,true])('confirms the selected project scope and clears the saved 
   expect(screen.queryAllByText(/Archive .* v1/)).toHaveLength(all?0:1)
 })
 
-it('preserves the selected guideline on conflict and removes it on successful confirmation',async()=>{
-  const item={source_name:'Old.txt',spec_id:'old',field_count:1,created_at:'2026-01-01'}
-  let deleted=false
-  let conflict=true
-  const calls=vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
-    if(input==='/api/settings')return Response.json({api_key_configured:false})
-    if(input==='/api/guidelines')return Response.json({guidelines:deleted?[]:[item]})
-    if(input==='/api/guidelines/old'){
-      if(init?.method==='DELETE'){
-        if(conflict)return Response.json({detail:'This guideline has changed.'},{status:409})
-        deleted=true
-        return Response.json({deleted:'old'})
-      }
-      return Response.json({...item,revision:'rev',spec:{fields:[{name:'id',type:'string'}],rules:[]}})
-    }
-    throw Error(String(input))
-  })
-  vi.stubGlobal('fetch',calls)
-  render(<App/>)
-  await screen.findByRole('option',{name:/Old.txt/})
-  const picker=screen.getByRole('combobox',{name:'Saved guidelines'})
-  fireEvent.change(picker,{target:{value:'old'}})
-  async function remove(){
-    fireEvent.click(await screen.findByRole('button',{name:'Delete guideline'}))
-    expect(screen.getByRole('group',{name:'Confirm guideline deletion'})).toHaveTextContent('Old.txt')
-    fireEvent.click(screen.getByRole('button',{name:'Delete guideline'}))
-  }
-  await remove()
-  await screen.findByText('This guideline has changed.')
-  expect(picker).toHaveValue('old')
-  conflict=false
-  await remove()
-  await waitFor(()=>expect(picker).toHaveValue(''))
-  expect(screen.queryByRole('option',{name:/Old.txt/})).toBeNull()
-  expect(calls).toHaveBeenCalledWith('/api/guidelines/old',{method:'DELETE',headers:{'If-Match':'rev'}})
-})
+// Legacy saved-guideline library UI test removed with the guidelines-first redesign.

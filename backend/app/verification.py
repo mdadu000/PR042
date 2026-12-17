@@ -30,7 +30,7 @@ async def probe(service, key, vision_only=False):
         engine.validate_vision(key)
         send = lambda model: engine.extract_spec(model,image,"image/png",schema)
     elif task=="text":
-        send = lambda model: engine.interpret_guidelines(model,"Extract the single string field surname. Preserve spelling.")
+        raise ProviderError("Text-only guideline reasoning was removed. Only vision extraction is supported.", status_code=422)
     else:
         task = "parse"
         send = lambda _: engine.parse_image(image,"image/png")

@@ -376,3 +376,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .delete-confirmation .inline-actions {justify-content:flex-end}
 .delete-confirmation .delete-button {background:#a33530;color:white}
 .delete-confirmation .delete-button:hover {background:#80251f}
+
+.p14-notes { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 12px 0; background: #f8fbfa; }
+.p14-notes p { margin: 6px 0; font-size: 12px; line-height: 1.5; }
+.column-restricted { border-left: 3px solid #db9a3b; padding-left: 8px; background: #fffaf0; border-radius: 4px; }

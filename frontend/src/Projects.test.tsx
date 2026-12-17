@@ -74,3 +74,45 @@ it('blocks more than three guideline documents before upload',async()=>{
   expect(await screen.findByRole('alert')).toHaveTextContent('no more than three')
   expect(fetchMock.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(0)
 })
+
+it('shows the P14_042 project notes, 92 columns, three locked restricted fields and requires the batch ID',async()=>{
+  const headers=['ImageName','DocType','Header Language','Doctype','Mother Maiden Name',...Array.from({length:87},(_,i)=>'Field '+(i+1))]
+  const columns=headers.map((header,i)=>({key:header,header,address:'Sheet1!'+String.fromCharCode(65+(i%26)),format:'',types:[],markers:[],zero_padded:false}))
+  const mappings=Object.fromEntries(columns.map(c=>{const restricted=['Mother Maiden Name','Header Language','Doctype'].includes(c.header);return [c.key, c.header==='ImageName'?'@filename':restricted?c.header:Object.keys({})[0]||c.header]}))
+  const entry={name:'P14_042',version:1,project_id:'p14',status:'review'}
+  const p={...entry,selected:'',choices:[],series_id:'',client_exception_confirmed:false,
+    p14:{project:'P14_042',series:'63448',restricted_headers:['Mother Maiden Name','Header Language','Doctype'],
+      restricted_batch_prefixes:['63448.IDX.016','63448.IDX.018','63448.IDX.019','63448.IDX.020','63448.IDX.021','63448.IDX.023','63448.IDX.024'],
+      scope_counts:{B:40,M:81,D:53,XM:76,XN:76,O:1},canonical_count:90},
+    guide:{rules:[],warnings:[],placements:[],conditional_fields:[],definitions:Object.fromEntries(headers.map(h=>[h,{description:'Rule text for '+h}])),classification:{},checkpoints:[],prefixes:[]},
+    reference:{name:'excelformat.xlsx'},guideline:{name:'P14_042_Consolidated_Extraction_Guidelines.pdf'},
+    template:{sheets:[{name:'Sheet1',example_count:0}],columns},mappings}
+  let body:any=null
+  const calls=vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
+    if(input==='/api/projects')return Response.json([entry])
+    if(input==='/api/projects/p14/1')return Response.json(p)
+    if(input==='/api/projects/p14/approve'){body=JSON.parse(String(init?.body));return Response.json({...p,status:'approved'})}
+    throw Error(String(input))
+  })
+  vi.stubGlobal('fetch',calls)
+  render(<Projects locked={false} onChange={vi.fn()}/>)
+  expect(await screen.findByText('92 columns in workbook order')).toBeInTheDocument()
+  expect(screen.getByText('Project notes')).toBeInTheDocument()
+  expect(screen.getByText(/Baptism is keyed as Event Type Birth/)).toBeInTheDocument()
+  expect(screen.getByText(/Batch-restricted fields:/)).toBeInTheDocument()
+  expect(document.querySelectorAll('.project-columns > div')).toHaveLength(92)
+  expect(screen.getAllByLabelText('Batch-restricted')).toHaveLength(3)
+  const approve=screen.getByRole('button',{name:'Approve project'})
+  fireEvent.click(screen.getByLabelText(/I reviewed/))
+  expect(approve).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('Batch / series ID'),{target:{value:'63448.IDX.016'}})
+  expect(await screen.findByText(/Allowed: Mother Maiden Name/)).toBeInTheDocument()
+  expect(approve).toBeDisabled()
+  fireEvent.click(screen.getByLabelText(/I reviewed/))
+  expect(approve).not.toBeDisabled()
+  fireEvent.click(approve)
+  await waitFor(()=>expect(body).not.toBeNull())
+  expect(body.series_id).toBe('63448.IDX.016')
+  expect(body.client_exception_confirmed).toBe(false)
+  expect(body.version).toBe(1)
+})

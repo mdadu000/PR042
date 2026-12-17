@@ -188,8 +188,7 @@ async def test_no_text_model_on_image_paths_and_masked_metrics(tmp_path):
         engine.checks[text,"vision"]={"valid":True}
         assert text not in engine.verified_models()
         assert engine.validate_vision("gemini:gemini-3.8-flash")=="gemini:gemini-3.8-flash"
-        for call in (engine.test_image(text,b"image","image/png"),engine.extract_spec(text,b"x","image/png",{}),
-                     engine.interpret_guidelines(text,"data",[(b"x","image/png")])):
+        for call in (engine.test_image(text,b"image","image/png"),engine.extract_spec(text,b"x","image/png",{})):
             with pytest.raises(ProviderError,match="vision"):
                 await call
         report = await performance(s)

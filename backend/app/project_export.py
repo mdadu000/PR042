@@ -23,8 +23,11 @@ def render(path, spec, rows, sanitize):
         if [str(c.value) if c.value is not None else "" for c in ws[header]] != sheet["headers"]:
             raise ValueError("Output header changed.")
         # Clear all client examples including comments. Keep cell styles and the original file intact.
+        last_column = max((i for i, h in enumerate(sheet["headers"], 1) if h.strip()), default=len(sheet["headers"]))
         for cell in list(ws._cells.values()):
-            if cell.row > header and cell.__class__.__name__ == "Cell":
+            if cell.row > header and cell.column <= last_column and cell.__class__.__name__ == "Cell":
+                if cell.data_type == "f":
+                    continue  # keep template formulas (summary rows, fixed cells)
                 cell.value = cell.comment = cell.hyperlink = None
         for offset, (data, unresolved, source, page) in enumerate(rows,1):
             target = header+offset

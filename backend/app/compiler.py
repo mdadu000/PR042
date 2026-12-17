@@ -20,6 +20,14 @@ SERIES = re.compile(r"\(([\d_]+)\)")
 PLACEHOLDER = re.compile(r"Worksheet: .*?; row \d+: [A-Z]+\d+=\[stored locally as an exclusion-list value\]")
 
 
+def _constraint_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(number) if number.is_integer() else number
+
+
 def unique(items):
     return list(dict.fromkeys(i for i in items if i))
 
@@ -133,14 +141,18 @@ def inspect_reference(wb):
         named = [(n, h) for n, h in enumerate(headers, 1) if h.strip()]
         if not named:
             continue
-        entry = {"name": ws.title, "headers": headers, "header_row": start, "example_count": 0,
-                 "merged": [str(r) for r in ws.merged_cells.ranges], "tables": [t.ref for t in ws.tables.values()]}
+        entry = {"name": ws.title, "headers": headers, "header_row": start, "data_start_row": start + 1,
+                 "example_count": 0, "freeze": str(ws.freeze_panes) if ws.freeze_panes else None,
+                 "column_widths": {k: d.width for k, d in ws.column_dimensions.items() if d.width},
+                 "merged": [str(r) for r in ws.merged_cells.ranges], "tables": [t.ref for t in ws.tables.values()],
+                 "formulas": [c.coordinate for row in ws.iter_rows(max_row=start) for c in row if c.data_type == "f"]}
         sheets.append(entry)
         items = []
         for n, h in named:
             sample = ws.cell(start+1, n)
             col = {"sheet": ws.title, "index": n, "header": h, "address": f"{ws.title}!{get_column_letter(n)}",
-                   "format": sample.number_format, "style": sample.style_id, "types": [], "blanks": 0,
+                   "letter": get_column_letter(n), "format": sample.number_format, "style": sample.style_id,
+                   "types": [], "blanks": 0,
                    "markers": [], "zero_padded": bool(re.fullmatch("00+", sample.number_format)),
                    "group": re.sub(r"\s*\d+$", "", h).strip(), "repeated": headers.count(h)>1}
             columns.append(col)
@@ -336,6 +348,19 @@ def compile_guide(source, selected, saved):
                             options["format"]=attrs["format"]
                         if attrs.get("fieldname") and norm(table[0])=="fieldlabel":
                             options["alias"]=attrs["fieldname"]
+                        for key, value in attrs.items():
+                            if not value:
+                                continue
+                            if key in ("allowedvalues", "allowed", "allowedoptions"):
+                                options["allowed_values"] = [x.strip() for x in re.split(r"[,;/|]", value) if x.strip()]
+                            elif key in ("min", "minimum", "minvalue", "minlength", "minlen"):
+                                options["min"] = _constraint_number(value)
+                            elif key in ("max", "maximum", "maxvalue", "maxlength", "maxlen"):
+                                options["max"] = _constraint_number(value)
+                            elif key in ("regex", "pattern"):
+                                options["regex"] = value
+                            elif key in ("zeropad", "zeropadwidth", "padwidth", "width") and value.isdigit():
+                                options["zero_pad_width"] = int(value)
                         define(parts[0],description,**options)
                         validations[parts[0]]=attrs
                         if current_class:

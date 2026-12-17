@@ -11,9 +11,9 @@ from typing import Any
 import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, RateLimitError
 
-from .config import Settings
+from .config import Settings, configured_providers
 from .provider import retry_delay, single_attempt
-from .provider import NVIDIAProvider, ProviderError, guideline_prompt
+from .provider import NVIDIAProvider, ProviderError
 
 
 def _gemini_finish_reason(response: Any) -> str | None:
@@ -127,47 +127,6 @@ class GoogleGeminiAdapter:
         prompt = _extraction_prompt(spec, None)
         return await self._generate(model, prompt, image, mime, schema)
 
-    async def interpret_guidelines(self, model: str, text: str, image_data: list[tuple[bytes, str]] | None = None,
-                                   *, compact: bool = False) -> dict[str, Any]:
-        schema = _guideline_schema()
-        prompt = guideline_prompt(text, compact=compact)
-        if image_data:
-            from google.genai import types
-            content: list[Any] = [prompt, *(types.Part.from_bytes(data=b, mime_type=m) for b, m in image_data)]
-            return await self._generate_contents(model, content, schema)
-        return await self._generate(model, prompt, schema=schema)
-
-    async def _generate_contents(self, model: str, contents: list[Any], schema: dict) -> dict[str, Any]:
-        # Preserve binary parts for scanned guidelines while sharing structured generation.
-        if not self.ready():
-            raise ProviderError("Gemini is disabled or GEMINI_API_KEY is not configured.")
-        from google.genai import types
-        started = time.perf_counter()
-        for attempt in range(self.settings.max_retries+1):
-            try:
-                await self._rate_limit()
-                async with self.semaphore:
-                    response = await self.client.aio.models.generate_content(model=model, contents=contents,
-                        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=schema,
-                            temperature=0, max_output_tokens=min(self.settings.max_completion_tokens,self.settings.gemini_max_tokens)))
-                break
-            except Exception as exc:
-                status=_status(exc)
-                if status in (401,403,404) or (status and status<500 and status not in (408,429)):
-                    raise _safe_provider_error("Gemini",exc) from None
-                if status==429 and _quota_error(exc):
-                    raise ProviderError("Gemini quota or credits are exhausted.",quota_exhausted=True,status_code=429, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
-                if single_attempt.get() or attempt>=self.settings.max_retries:
-                    if status==429:
-                        raise ProviderError("Gemini rate limit retries exhausted; queue paused for quota check.",quota_exhausted=not single_attempt.get(),status_code=429, attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
-                    raise _retry_failure("Gemini", exc, attempt + 1) from None
-                await asyncio.sleep(_retry_delay(exc,attempt))
-        usage = getattr(response, "usage_metadata", None)
-        return {"text": response.text or "", "model": model, "provider": self.provider_id,
-                "finish_reason": _gemini_finish_reason(response),
-                "usage": ({"prompt_tokens": getattr(usage,"prompt_token_count",None), "completion_tokens": getattr(usage,"candidates_token_count",None)} if usage else None),
-                "latency_ms": round((time.perf_counter()-started)*1000)}
-
     async def close(self) -> None:
         if self.client:
             await self.client.aio.aclose()
@@ -240,16 +199,6 @@ class GroqAdapter:
         return await self._complete(model, _image_message(_extraction_prompt(spec,schema),image,mime),
                                     {"type":"json_object"})
 
-    async def interpret_guidelines(self, model: str, text: str, image_data: list[tuple[bytes,str]] | None = None,
-                                   *, compact: bool = False) -> dict[str, Any]:
-        # Google's uppercase Schema dialect is rejected by Groq. Use JSON mode
-        # and validate the result against the same application schema.
-        content: list[dict[str, Any]] = [{"type": "text", "text": guideline_prompt(text, compact=compact)}]
-        for raw,mime in image_data or []:
-            content.append({"type":"image_url","image_url":{"url":f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"}})
-        return await self._complete(model,[{"role":"user","content":content}],
-                                    {"type":"json_object"})
-
     async def close(self) -> None:
         await self.client.close()
 
@@ -291,6 +240,8 @@ class AIEngine:
         self.router = None
         self.parse_adapter = NemotronParseAdapter(settings)
         self._semaphore = nvidia._semaphore
+        # Computed once at startup. Restart the backend after editing .env keys.
+        self._configured = tuple(configured_providers(settings))
         self.model_checks: dict[str,str] = {}
         self.checks = {}
         # The opt-in local benchmark writes only sanitized, capability-specific outcomes.
@@ -308,6 +259,15 @@ class AIEngine:
             state="passed" if item["valid"] else (f"HTTP {item['http']}" if item.get("http")!=200 and item.get("http") else "timeout or invalid result")
             self.model_checks[key]=f"{task} {state}"
 
+    def configured_providers(self) -> list[str]:
+        """Providers that have an API key in .env and an enable flag set to true.
+
+        This is the only source of eligible providers. It is computed once at
+        startup (config.configured_providers). No provider is ever used without
+        a configured key, even as a fallback. Order follows PROVIDER_PRIORITY.
+        """
+        return list(self._configured)
+
     def _vision_candidates(self):
         defaults={"nvidia":self.settings.nvidia_primary_model,"gemini":self.settings.gemini_model,
                   "groq":self.settings.groq_vision_model}
@@ -321,8 +281,11 @@ class AIEngine:
                 if self.checks.get((key,"text"),{}).get("valid",True): untested.append(key)
             elif result.get("valid"):
                 tested.append(key)
+        configured = set(self.configured_providers())
         for (key,task),check in self.checks.items():
             if task=="vision" and check.get("valid") and key not in tested:
+                if key.split(":",1)[0] not in configured:
+                    continue
                 try:
                     tested.append(self.validate_vision(key))
                 except ProviderError:
@@ -331,9 +294,12 @@ class AIEngine:
 
     def verified_models(self):
         choices = []
+        configured = set(self.configured_providers())
         for key in dict.fromkeys([self.primary_model(), *self._vision_candidates(),
                                   *(key for key, task in self.checks if task=="vision")]):
             if not self.checks.get((key, "vision"), {}).get("valid"):
+                continue
+            if key.split(":",1)[0] not in configured:
                 continue
             try:
                 choices.append(self.validate_vision(key))
@@ -342,12 +308,23 @@ class AIEngine:
         return choices
 
     def fallback_model(self):
+        configured = self.configured_providers()
         if self.settings.ai_fallback_model:
-            return self.settings.ai_fallback_model
+            if self.settings.ai_fallback_model.split(":",1)[0] in configured:
+                return self.settings.ai_fallback_model
         if self.checks:
             return next((key for key in self._vision_candidates() if key!=self.primary_model()
+                         and key.split(":",1)[0] in configured
                          and self.checks.get((key,"vision"),{}).get("valid")), "")
-        return "nvidia:"+self.settings.nvidia_fallback_model
+        primary = self.primary_model()
+        defaults = {"nvidia": self.settings.nvidia_fallback_model, "gemini": self.settings.gemini_flash_model,
+                    "groq": self.settings.groq_vision_model}
+        primary_provider = primary.split(":",1)[0] if primary else ""
+        for name in configured:
+            if name == primary_provider:
+                candidate = f"{name}:{defaults[name]}"
+                return candidate if candidate != primary else ""
+        return ""
 
     def validate_vision(self, key):
         name, model=self._resolve(key)
@@ -372,7 +349,7 @@ class AIEngine:
         if self.settings.ai_provider in self.adapters and self.settings.ai_provider != "auto":
             if self._enabled(self.settings.ai_provider): return self.settings.ai_provider
         order=[p.strip() for p in self.settings.ai_provider_order.split(",") if p.strip() in self.adapters]
-        return next((name for name in order if self._enabled(name)), "nvidia")
+        return next((name for name in order if self._enabled(name)), "")
 
     def _enabled(self, name: str) -> bool:
         if name=="nvidia": return self.settings.enable_nvidia and bool(self.settings.nvidia_api_key)
@@ -381,6 +358,8 @@ class AIEngine:
 
     def _resolve(self, model: str | None = None) -> tuple[str,str]:
         provider_name=self._provider_name(model)
+        if not provider_name:
+            raise ProviderError("No enabled provider has an API key configured in .env.")
         raw=(model or "").strip()
         if ":" in raw and raw.split(":",1)[0] in self.adapters:
             raw=raw.split(":",1)[1]
@@ -406,40 +385,33 @@ class AIEngine:
     def primary_model(self) -> str:
         if self.settings.ai_primary_model:
             selected=self.settings.ai_primary_model
-            if ":" in selected and selected.split(":",1)[0] in self.adapters:
-                return selected
+            if ":" in selected:
+                provider_name = selected.split(":",1)[0]
+                if provider_name in self.adapters and self._enabled(provider_name):
+                    return selected
         if self.settings.ai_provider=="auto":
             candidates=self._vision_candidates()
             if candidates: return candidates[0]
-            if self.checks: return "auto"
         name=self._provider_name()
+        if not name:
+            return ""
         if name=="gemini": model=self.settings.gemini_model
         elif name=="groq": model=self.settings.groq_vision_model
         else: model=self.settings.nvidia_primary_model
         return f"{name}:{model}"
 
-    def primary_text_model(self) -> str:
-        primary=self.primary_model()
-        provider_name,_,model_id=primary.partition(":")
-        if primary=="auto": return "auto"
-        if provider_name=="groq":
-            for mid in (self.settings.groq_text_model,self.settings.groq_fast_text_model):
-                if self.checks.get(("groq:"+mid,"schema"),{}).get("valid",True):
-                    return "groq:"+mid
-        return primary
-
     def model_catalog(self) -> list[dict[str,Any]]:
         configured={
             "nvidia":(bool(self.settings.nvidia_api_key),self.settings.enable_nvidia,[
-                (self.settings.nvidia_primary_model,"vision","image extraction, guideline interpretation"),
+                (self.settings.nvidia_primary_model,"vision","image extraction"),
                 (self.settings.nvidia_alternative_model,"vision","image extraction"),
                 (self.settings.nvidia_fallback_model,"vision","selective fallback"),
                 (self.settings.nvidia_small_model,"vision","candidate, disabled unless selected"),
                 (self.settings.nvidia_omni_model,"vision","English-listed image extraction"),
                 (self.settings.nvidia_glm_model,"vision","image extraction"),]),
-            "gemini":(bool(self.settings.gemini_api_key),self.settings.gemini_enabled,[(self.settings.gemini_model,"vision","image extraction and guideline interpretation"),
+            "gemini":(bool(self.settings.gemini_api_key),self.settings.gemini_enabled,[(self.settings.gemini_model,"vision","image extraction"),
                 (self.settings.gemini_flash_model,"vision","image extraction")]),
-            "groq":(bool(self.settings.groq_api_key),self.settings.groq_enabled,[(self.settings.groq_vision_model,"vision","image extraction and guideline interpretation"),
+            "groq":(bool(self.settings.groq_api_key),self.settings.groq_enabled,[(self.settings.groq_vision_model,"vision","image extraction"),
                 (self.settings.groq_text_model,"text","text-only tasks"),(self.settings.groq_fast_text_model,"text","text-only tasks")]),
             "nvidia-parse":(bool(self.settings.nvidia_api_key),self.settings.enable_nvidia,[("nvidia/nemotron-3.5-parse","document parser","OCR/layout Markdown; separate multipart endpoint")])}
         for name,ids in self.settings.additional_vision_models.items():
@@ -459,7 +431,7 @@ class AIEngine:
             raise ProviderError("No enabled vision model passed the available checks. Test or select a provider.")
         provider_name,resolved=self._resolve(model)
         key = f"{provider_name}:{resolved}"
-        if method in ("extract","test_image","extract_spec") or (method=="interpret_guidelines" and len(args)>1 and args[1]):
+        if method in ("extract","test_image","extract_spec"):
             self.validate_vision(key)
         async def send(_):
             if method=="extract" and provider_name!="nvidia":
@@ -502,9 +474,6 @@ class AIEngine:
             self.model_checks[key]=("quota exhausted" if exc.quota_exhausted else "authentication failed" if exc.status_code in (401,403) else "model unavailable" if exc.status_code==404 else "image inference failed")
             raise
     async def extract_spec(self, model: str, image: bytes, mime: str, spec: dict[str,Any]): return await self._call("extract_spec",model,image,mime,spec)
-    async def interpret_guidelines(self, model: str, text: str, images: list[tuple[bytes,str]] | None = None,
-                                   *, compact: bool = False):
-        return await self._call("interpret_guidelines", model, text, images, compact=compact)
 
     async def parse_image(self,image:bytes,mime:str):
         if not self.settings.enable_nvidia or not self.settings.nvidia_api_key:
@@ -583,8 +552,23 @@ async def _wait_rpm(times:list[float], lock:asyncio.Lock, rpm:int) -> None:
 
 
 def _quota_error(exc: Exception) -> bool:
+    """True when the provider reports a daily/quota/billing exhaustion.
+
+    Provider error shapes:
+    - NVIDIA (OpenAI-compatible): 429, insufficient_quota, rate_limit_exceeded.
+      Nemotron Parse multipart errors have the same shape.
+    - Groq (OpenAI-compatible): 429, rate_limit_exceeded, tokens per minute/day.
+      Groq Qwen vision may be paid; FREE_TIER_ONLY still blocks paid approvals.
+    - Gemini (google-genai): 429, RESOURCE_EXHAUSTED, RPM/RPD/TPM messages.
+    Per-minute limits are rate limits (short Retry-After cooldown); only daily
+    and billing terms become 24-hour quota exhaustion here.
+    """
     text=str(exc).casefold()
-    return any(term in text for term in ("per day","perday","requests/day","tokens/day","daily quota","limit: 0","billing tier"))
+    return any(term in text for term in (
+        "per day","perday","requests/day","tokens/day","daily quota","limit: 0","billing tier",
+        "insufficient_quota","insufficient quota","quota_exhausted","requests per day",
+        "tokens per day","exceeded your current quota","rpd","tpd","billing",
+    ))
 
 
 def _retry_delay(exc: Exception, attempt: int) -> float:

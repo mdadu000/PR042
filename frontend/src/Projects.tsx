@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
-import {BookOpenText, Check, FileSpreadsheet, LoaderCircle, Plus} from 'lucide-react'
+import {BookOpenText, Check, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus} from 'lucide-react'
 import {DeleteSavedItem} from './DeleteSavedItem'
 
 type Entry={project_id:string;version:number;name:string;status:'select'|'review'|'approved';revision?:string}
@@ -10,6 +10,8 @@ export type Profile=Entry & {
   guide:{placements:{row:number;sheet:string;guideline_name?:string}[];warnings:string[];definitions:Record<string,{description?:string}>;conditional_fields:string[]
     classification:Record<string,{description:string}>;checkpoints:{applied:boolean}[];prefixes:string[];rules:string[]}
   mappings:Record<string,string>;adjacent_record_key?:string;continuation_type?:string;duplicate_policy?:string;instructions?:string
+  series_id?:string;client_exception_confirmed?:boolean
+  p14?:{project?:string;series?:string;restricted_headers?:string[];restricted_batch_prefixes?:string[];scope_counts?:Record<string,number>;canonical_count?:number}|null
 }
 const idOf=(p:Entry)=>p.project_id+'/'+p.version
 const stored='archive.project'
@@ -19,7 +21,7 @@ async function api<T>(url='',init?:RequestInit):Promise<T>{
   if(!res.ok) throw new Error(typeof data.detail==='string'?data.detail:'Check project files and configuration.')
   return data
 }
-export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>void;locked:boolean;model?:string}){
+export function Projects({onChange,locked}:{onChange:(p:Profile|null)=>void;locked:boolean}){
   const [list,setList]=useState<Entry[]>([])
   const [profile,setProfile]=useState<Profile|null>(null)
   const [editing,setEditing]=useState(false)
@@ -30,21 +32,22 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
   const [review,setReview]=useState(false)
   const [all,setAll]=useState(false)
   const [visual,setVisual]=useState('')
-  const [permit,setPermit]=useState(false)
-  const [analysis,setAnalysis]=useState('')
   const [choice,setChoice]=useState('')
   const [bindings,setBindings]=useState<Record<string,string>>({})
   const [continuation,setContinuation]=useState('')
   const [adjacent,setAdjacent]=useState('')
   const [duplicate,setDuplicate]=useState('skip')
   const [notes,setNotes]=useState('')
+  const [seriesId,setSeriesId]=useState('')
+  const [exception,setException]=useState(false)
   const form=useRef<HTMLFormElement>(null)
   function show(p:Profile|null){
     setNotice('')
-    setVisual('');setPermit(false);setAnalysis('')
+    setVisual('')
     setProfile(p);setChoice(p?.selected||'');setReplace(false);setReview(false);setEditing(false)
     setBindings(p?.mappings||{});setAll(false);setNotes(p?.instructions||'')
     setContinuation(p?.continuation_type||'');setAdjacent(p?.adjacent_record_key||'');setDuplicate(p?.duplicate_policy||'skip')
+    setSeriesId(p?.series_id||'');setException(!!p?.client_exception_confirmed)
     if(p) localStorage.setItem(stored,idOf(p))
     else localStorage.removeItem(stored)
     onChange(p?.status==='approved'?p:null)
@@ -96,6 +99,17 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
   const unresolved=columns.filter(c=>!p?.mappings[c.key])
   const versions=list.filter(item=>item.project_id===p?.project_id)
   const latest=!p||versions[0]?.version===p.version
+  const p14=p?.p14||null
+  const restrictedHeaders=p14?.restricted_headers||[]
+  const restrictedPrefixes=p14?.restricted_batch_prefixes||[]
+  const cleanSeries=seriesId.trim()
+  const seriesOnAllowList=!!cleanSeries&&restrictedPrefixes.some(prefix=>{
+    const upper=cleanSeries.toUpperCase(), wanted=prefix.toUpperCase()
+    return upper.startsWith(wanted)&&!/^[0-9]/.test(upper.slice(wanted.length))
+  })
+  const p14Eligible=!!p14&&(seriesOnAllowList||exception)
+  const approveBlocked=!review||!!remaining.length||!latest||(!!p14&&!cleanSeries)
+  const scope=p14?.scope_counts||{}
   async function remove(all:boolean){
     if(!p)return
     const whole=all||versions.length===1
@@ -158,27 +172,28 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
           {p.guide.rules.map(r=><p key={r}>{r}</p>)}
         </details>
         {!!p.guide.placements?.length&&<details><summary>View embedded examples ({p.guide.placements.length})</summary>
-          <select aria-label="Embedded example" value={visual} onChange={e=>{setVisual(e.target.value);setPermit(false);setAnalysis('')}}>
+          <select aria-label="Embedded example" value={visual} onChange={e=>setVisual(e.target.value)}>
             <option value="">Select an example to display locally</option>
             {p.guide.placements.map((v,i)=><option key={i} value={String(i)}>{i+1}. {v.guideline_name?v.guideline_name+' · ':''}{v.sheet} · row {v.row||'unknown'}</option>)}
           </select>
-          {visual&&<>
-            <a target="_blank" rel="noreferrer" href={'/api/projects/'+idOf(p)+'/visuals/'+visual}><img loading="lazy" style={{maxHeight:420,objectFit:'contain'}} src={'/api/projects/'+idOf(p)+'/visuals/'+visual} alt="Embedded guideline example"/></a>
-            {model&&<><label className="confirm"><input type="checkbox" checked={permit} onChange={e=>setPermit(e.target.checked)}/> I authorize one free request to {model} with this example and nearby guideline text.</label>
-              <button className="button button-outline" disabled={!permit} onClick={async()=>{
-                setBusy(true);setError('')
-                try{
-                  const response=await api<{cached:boolean;interpretation:object}>('/'+idOf(p)+'/visuals/'+visual+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,authorized_free_request:true})})
-                  setAnalysis((response.cached?'Saved interpretation':'New interpretation')+'\n'+JSON.stringify(response.interpretation,null,2))
-                }catch(e){setError((e as Error).message)}
-                finally{setBusy(false);setPermit(false)}
-              }}>Interpret this example</button></>}
-            {analysis&&<><p>Check the interpretation and add any applicable instructions below. Example values are excluded from new records.</p><textarea readOnly value={analysis} aria-label="Example interpretation"/></>}
-          </>}
+          {visual&&<a target="_blank" rel="noreferrer" href={'/api/projects/'+idOf(p)+'/visuals/'+visual}><img loading="lazy" style={{maxHeight:420,objectFit:'contain'}} src={'/api/projects/'+idOf(p)+'/visuals/'+visual} alt="Embedded guideline example"/></a>}
         </details>}
-        <button className="text-button" onClick={()=>setAll(!all)}>{all?'Show originally unresolved':'Review all '+columns.length+' columns'}</button>
-        <div className="project-columns">{(all?columns:unresolved).map(c=><div key={c.key}>
-          <label>{c.address} · {c.header}
+        {p14&&<div className="p14-notes">
+          <details open><summary>Project notes</summary>
+            <p><b>Batch-restricted fields:</b> Mother Maiden Name, Header Language and Doctype are keyed only when the batch/series ID starts with one of {restrictedPrefixes.join(', ')}. For every other batch these three columns stay blank (batch_restricted) unless the client confirms an exception.</p>
+            <p><b>Baptism and Burial:</b> Baptism is keyed as Event Type Birth, and Burial as Event Type Death. The subtype stays in review metadata only and never becomes a workbook column.</p>
+          </details>
+          <label>Batch / series ID (required)
+            <input aria-label="Batch / series ID" value={seriesId} onChange={e=>{setSeriesId(e.target.value);setReview(false)}} placeholder="e.g. 63448.IDX.016" />
+            <small>{cleanSeries?(p14Eligible?'Allowed: Mother Maiden Name, Header Language and Doctype may be keyed.':'Not on the allow-list: restricted fields stay blank (batch_restricted).'):'Enter the batch/series ID to check the restricted-field allow-list.'}</small>
+          </label>
+          <label className="confirm"><input type="checkbox" checked={exception} onChange={e=>{setException(e.target.checked);setReview(false)}} /> Client confirmed an exception for batch-restricted fields.</label>
+          <p><b>Scope / eligibility summary:</b> {columns.length} workbook columns in order. Per record: B={scope.B??40} birth, M={scope.M??81} marriage, D={scope.D??53} death, XM={scope.XM??76} mixed marriage, XN={scope.XN??76} mixed banns, O=notes only. Fields outside the record's scope stay blank.</p>
+        </div>}
+        {!p14&&<button className="text-button" onClick={()=>setAll(!all)}>{all?'Show originally unresolved':'Review all '+columns.length+' columns'}</button>}
+        {p14&&<p><b>{columns.length} columns in workbook order</b> · {restrictedHeaders.length} batch-restricted fields are marked with a lock.</p>}
+        <div className="project-columns">{(all||p14?columns:unresolved).map(c=><div key={c.key} className={restrictedHeaders.includes(c.header)?'column-restricted':''}>
+          <label>{c.address} · {c.header}{restrictedHeaders.includes(c.header)&&<> <LockKeyhole size={14} aria-label="Batch-restricted" /></>}
             <select aria-label={'Map '+c.key} value={bindings[c.key]||''} onChange={e=>{setBindings({...bindings,[c.key]:e.target.value});setReview(false)}}>
               <option value="">Choose mapping</option>
               {!!types.length&&<option value="@class">Document classification</option>}
@@ -188,6 +203,7 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
             </select>
           </label>
           {types.length>0&&!bindings[c.key]&&c.header.toLowerCase()==='doctype'&&<small>Choose Document classification if this column holds the image type. Check the separate abbreviation field before approval.</small>}
+          {restrictedHeaders.includes(c.header)&&<small>Batch-restricted: keyed only for the approved batch prefixes; otherwise blank unless the client exception is confirmed.</small>}
           <small>{c.format} {c.zero_padded?'· Keep leading zeros':''} {p.guide.definitions[bindings[c.key]]?.description}</small>
         </div>)}</div>
         <details open={!!types.length}><summary>Continuation, duplicate and extraction rules</summary>
@@ -204,8 +220,9 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
           <label>Additional approved instructions<textarea value={notes} onChange={e=>setNotes(e.target.value)}/></label>
         </details>
         <label className="confirm"><input type="checkbox" checked={review} onChange={e=>setReview(e.target.checked)}/> I reviewed the specification, warnings, rules and mappings.</label>
-        <button disabled={!review||!!remaining.length||!latest} className="button button-primary" onClick={()=>void run(()=>api('/'+p.project_id+'/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+        <button disabled={approveBlocked} className="button button-primary" onClick={()=>void run(()=>api('/'+p.project_id+'/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
           version:p.version,reviewed:review,mappings:bindings,continuation_type:continuation,adjacent_record_key:adjacent||null,duplicate_policy:duplicate,instructions:notes,
+          series_id:seriesId.trim(),client_exception_confirmed:exception,
         })}))}><Check size={15}/>{editing?'Save as new version':'Approve project'}</button>
       </div>}
     </fieldset>

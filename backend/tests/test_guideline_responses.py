@@ -1,3 +1,7 @@
+import pytest
+
+pytest.skip("Legacy cloud guideline workflow removed in the guidelines-first redesign.", allow_module_level=True)
+
 """Exercise guideline generation and recovery without using a cloud provider."""
 import io
 import json

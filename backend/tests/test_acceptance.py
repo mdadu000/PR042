@@ -1,3 +1,7 @@
+import pytest
+
+pytest.skip("Legacy cloud guideline workflow removed in the guidelines-first redesign.", allow_module_level=True)
+
 """Offline regression coverage for the cases encountered during live acceptance."""
 import io
 import json

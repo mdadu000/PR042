@@ -4,6 +4,10 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 
+class UnexpectedField(ValueError):
+    """The model returned a field that is not in the approved extraction specification."""
+
+
 class FieldSpec(BaseModel):
     model_config = ConfigDict(extra="allow")
     name: str
@@ -97,4 +101,5 @@ class ExtractionSpec(BaseModel):
         return create_model("ExtractedRecord", __config__=ConfigDict(extra="forbid"),
             uncertain_fields=(list[str], Field(default_factory=list, alias="_uncertain")),
             evidence_excerpts=(list[str], Field(default_factory=list, alias="_evidence")),
+            subtype_hint=(str | None, Field(default=None, alias="subtype")),
             **{f"field_{i}": (annotation(field), Field(..., alias=field.name)) for i, field in enumerate(self.fields)})

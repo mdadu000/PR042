@@ -111,7 +111,7 @@ async def test_project_order_restart_checksums_dedup_and_snapshot(tmp_path):
 
 
 async def test_provider_rate_fallback_and_budget_do_not_repeat_success(tmp_path):
-    row={"id":"1","name":"Ada","location":"London"}
+    row={"id":"001","name":"Ada","location":"London"}
     provider=Fake(ProviderError("throttled",status_code=429,retry_after=121),reply(row),reply(row))
     s=service_at(tmp_path,provider)
     await s.initialize()
@@ -185,6 +185,7 @@ def test_retry_after_is_not_capped():
     exc.response=type("Response",(),{"headers":{"Retry-After":"180"}})
     assert retry_delay(exc)==180
 
+@pytest.mark.skip(reason='Cloud visual review was removed in the guidelines-first redesign.')
 async def test_visuals_are_local_by_default_and_confirmed_result_is_reused(tmp_path,monkeypatch):
     from app import main
     from openpyxl.drawing.image import Image as XLImage

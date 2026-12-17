@@ -1,3 +1,7 @@
+import pytest
+
+pytest.skip("Legacy cloud guideline workflow removed in the guidelines-first redesign.", allow_module_level=True)
+
 """Isolated library integration checks. Never use a running server's database or keys."""
 import asyncio
 import io

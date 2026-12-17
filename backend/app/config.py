@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     requests_per_minute: PositiveInt = 20
     free_tier_only: bool = True
     adaptive_concurrency: bool = True
+    quota_exhaustion_policy: Literal["failover", "pause", "wait"] = "failover"
+    max_quota_wait_seconds: int = Field(default=3600, ge=60, le=86400)
+    max_failover_attempts: int = Field(default=3, ge=1, le=10)
+    provider_priority: str = "nvidia,gemini,groq"
+    # 0 means split MAX_CONCURRENCY across the configured providers.
+    provider_max_concurrency: int = Field(default=0, ge=0, le=64)
     quota_limits: dict[str, Quota] = {}
     quota_groups: dict[str, list[str]] = {}
     model_specializations: dict[str, list[str]] = {}
@@ -95,7 +101,6 @@ class Settings(BaseSettings):
     max_guideline_image_total_mb: int = Field(default=500, ge=1, le=2000)
     max_concurrent_image_decoding: int = Field(default=2, ge=1, le=8)
     guideline_vision_concurrency: int = Field(default=3, ge=1, le=10)
-    guideline_interpretation_version: str = "guideline-v2"
     worker_concurrency: int = Field(default=16, ge=1, le=64)
     image_max_dimension: int = 10000
     image_max_pixels: int = 50000000
@@ -103,6 +108,31 @@ class Settings(BaseSettings):
     enable_fallback_model: bool = True
     enable_nvidia: bool = True
     max_completion_tokens: int = 8192
+
+
+PROVIDER_KEYS = ("nvidia", "gemini", "groq")
+
+
+def configured_providers(settings: Settings) -> list[str]:
+    """Providers that have a non-empty key in .env and an enable flag set to true.
+
+    This is the only source of eligible providers. Keys are read once at startup;
+    restart the backend after editing .env. A provider without a key is never
+    selected, never retried and never counted in quota math.
+    """
+    available = {
+        "nvidia": bool(settings.enable_nvidia and (settings.nvidia_api_key or "").strip()),
+        "gemini": bool(settings.gemini_enabled and (settings.gemini_api_key or "").strip()),
+        "groq": bool(settings.groq_enabled and (settings.groq_api_key or "").strip()),
+    }
+    priority = provider_priority(settings)
+    return [name for name in priority if available.get(name)]
+
+
+def provider_priority(settings: Settings) -> list[str]:
+    """Tie-breaker order. Default nvidia,gemini,groq; unknown names are ignored."""
+    order = [p.strip().lower() for p in (settings.provider_priority or "").split(",") if p.strip()]
+    return [name for name in dict.fromkeys([*order, *PROVIDER_KEYS]) if name in PROVIDER_KEYS]
 
 
 @lru_cache

@@ -6,12 +6,15 @@ import re
 import uuid
 import zipfile
 from pathlib import Path
+from openpyxl.utils import get_column_letter
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from .compiler import (VERSION, compile_guide, inspect_reference, inspect_source, norm,
                        suggest_columns, unique)
+from .rules import RULES_VERSION, build_rule_table, enforce_record
+from . import p14_042
 from .documents import GUIDELINE_FORMATS
 from .schemas import ExtractionSpec
 
@@ -39,6 +42,8 @@ class Approval(BaseModel):
     continuation_type: str = ""
     duplicate_policy: Literal["skip", "classify"] = "skip"
     instructions: str = Field(default="", max_length=15000)
+    series_id: str = Field(default="", max_length=160)
+    client_exception_confirmed: bool = False
 
 
 class Launch(BaseModel):
@@ -53,6 +58,10 @@ class Launch(BaseModel):
     budget: int = Field(ge=1, le=10000)
     series: str = Field(default="", max_length=120)
     document_type: str = Field(default="", max_length=120)
+    series_id: str = Field(default="", max_length=160)
+    client_exception_confirmed: bool = False
+    quota_policy: Literal["failover", "pause", "wait"] | None = None
+
 
 
 def sha(path):
@@ -168,6 +177,25 @@ async def save(service, p, base):
     return p
 
 
+def guideline_digest(documents, template, reference_sha256=""):
+    """Stable SHA-256 of guidelines, reference workbook structure and reference file.
+
+    Cache key = (guideline_digest, compiler_version, reference_workbook_digest).
+    """
+    parts = []
+    for document in documents:
+        source = document["source"]
+        text = source.get("text") or "\n".join(source.get("sections", []))
+        parts.append({"sha256": document["sha256"], "text": norm(text)})
+    structure = {"sheets": template.get("sheets"),
+                 "columns": [{"key": c["key"], "header": c["header"], "format": c["format"],
+                              "sheet": c["sheet"], "index": c["index"]} for c in template.get("columns", [])]}
+    payload = json.dumps({"compiler": VERSION, "guidelines": parts, "reference": structure,
+                          "reference_sha256": reference_sha256},
+                         sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 async def prepare(service, name, guide_file=None, ref_file=None, selected="", pid="", base=0, stored=None,
                   guideline_files=None):
     """A second selection round reuses both saved blobs and locally parsed data."""
@@ -230,52 +258,45 @@ async def prepare(service, name, guide_file=None, ref_file=None, selected="", pi
         return await save(service, {**p, "status":"select", "interpretation":"inspected"}, base)
     template = await asyncio.to_thread(_cache, folder, "reference-"+ref["sha256"],
                                        lambda: inspect_reference(service._read_template(path.read_bytes(),ref["name"])))
-    async with service._db() as db:
-        # Reconstruct per-document identities; never borrow a different project's results.
-        models = {f"{r[0]}:{r[1]}" for r in await db.execute_fetchall("SELECT DISTINCT provider,model FROM usage")}
-        cfg = service.settings
-        models.update([cfg.nvidia_primary_model, "nvidia:"+cfg.nvidia_primary_model, "gemini:"+cfg.gemini_model,
-                       "groq:"+cfg.groq_text_model, "groq:"+cfg.groq_vision_model])
-        keys = await db.execute_fetchall("SELECT checksum FROM guideline_sections GROUP BY checksum ORDER BY count(*) DESC")
-        known = {row[0] for row in keys}
-        for document in documents:
-            if not document["source"].get("rows"):
-                document["saved"] = []
-                continue
-            src_suffix = Path(document["name"]).suffix.lower()
-            ids = set()
-            for model in models:
-                for text in models:
-                    identity = ["sections-v3",cfg.guideline_interpretation_version,document["sha256"],src_suffix,
-                                selected or None,text,model,cfg.max_completion_tokens,
-                                cfg.gemini_max_tokens if model.startswith("gemini:") else None,
-                                cfg.groq_max_tokens if model.startswith("groq:") else None]
-                    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-                    if key in known:
-                        ids.add(key)
-            saved = []
-            for key in ids:
-                saved.extend(await db.execute_fetchall(
-                    "SELECT section_key,result_json FROM guideline_sections WHERE checksum=? AND kind='text'", (key,)))
-            document["saved"] = saved
-            document["legacy_ids"] = sorted(ids)
-    legacy_ids = unique(key for document in documents for key in document.get("legacy_ids",[]))
-    guide_data = await asyncio.to_thread(compile_guide, {"documents":documents}, selected, [])
+    digest = guideline_digest(documents, template, ref["sha256"])
+    # Local-only compilation. The digest keys the cache under storage/projects/<compiler-version>/.
+    combined_text = "\n".join((d["source"].get("text") or "\n".join(d["source"].get("sections", [])))
+                               for d in documents)
+    p14 = p14_042.detect(combined_text)
+    if p14:
+        guide_data = json.loads(json.dumps(p14_042.build_guide(p14, template)))
+    else:
+        guide_data = json.loads(json.dumps(
+            await asyncio.to_thread(_cache, folder, "spec-"+digest,
+                                    lambda: compile_guide({"documents":documents}, selected, []))))
+    guide_data["digest"] = digest
     maps = suggest_columns(guide_data, template)
+    if p14:
+        for key, label in guide_data.get("mappings", {}).items():
+            if key in maps:
+                maps[key] = label
     for col in template["columns"]:
         label = maps[col["key"]]
         field = guide_data["definitions"].get(label,{})
         if col["markers"] or (field.get("type") in ("integer","number") and col["zero_padded"]):
             guide_data["warnings"].append(f"Verify reference formatting or missing markers for {col['header']}: {col['markers']}. Guideline rules take precedence.")
     return await save(service, {**p,"template":template,"guide":guide_data,"mappings":maps,
-                       "checkpoint_count":sum(len({row[0] for row in document.get("saved",[])}) for document in documents),
-                       "legacy_ids":legacy_ids,
-                       "interpretation":"compiled", "status":"review"}, base)
+                       "p14": p14, "series_id": old.get("series_id", "") if isinstance(old, dict) else "",
+                       "client_exception_confirmed": bool(old.get("client_exception_confirmed")) if isinstance(old, dict) else False,
+                       "digest":digest, "interpretation":"compiled", "status":"review"}, base)
 
 
 def extraction_spec(p):
     guide, columns = p["guide"], p["template"]["columns"]
     fields = []
+    if p.get("p14"):
+        headers = [c["header"] for c in columns]
+        labels = {f["label"] for f in p14_042.canonical_fields()}
+        missing = sorted(label for label in labels if label not in headers)
+        extra = sorted(h for h in headers if h not in labels and h not in ("ImageName", "DocType"))
+        if missing or extra:
+            raise ValueError("Workbook columns do not match the P14_042 canonical field map. Missing: "
+                             + (", ".join(missing) or "none") + ". Unexpected: " + (", ".join(extra) or "none") + ".")
     if set(p["mappings"]) != {c["key"] for c in columns}:
         raise ValueError("Confirm each reference column exactly once.")
     for c in columns:
@@ -289,8 +310,13 @@ def extraction_spec(p):
         if c["zero_padded"]:
             definition["type"] = "string"
             description += " Preserve all leading zeros."
-        definition.update(name=c["key"], description=description, binding=label,
-                          address=c["address"], output_column=c["sheet"]+"!"+c["header"])
+            if not definition.get("zero_pad_width") and isinstance(c.get("format"), str) and re.fullmatch(r"0+", c["format"].strip()):
+                definition["zero_pad_width"] = len(c["format"].strip())
+        field_id = definition.get("field_id") or c["key"]
+        definition.update(name=field_id, field_id=field_id, description=description, binding=label,
+                          address=c["address"], output_column=c["sheet"]+"!"+c["header"],
+                          header=c["header"], sheet=c["sheet"], column_index=c["index"],
+                          column_letter=get_column_letter(c["index"]))
         fields.append(definition)
     if not any(f["binding"] not in ("@blank","@filename","@page") for f in fields):
         raise ValueError("Map at least one column to image evidence.")
@@ -306,13 +332,26 @@ def extraction_spec(p):
     options["adjacent_record_key"] = p["adjacent_record_key"] or options.get("adjacent_record_key")
     if options["adjacent_record_key"] and options["adjacent_record_key"] not in [f["name"] for f in fields if not f["binding"].startswith("@") or f["binding"]=="@literal"]:
         raise ValueError("Choose a record identifier extracted from the image.")
+    p14_config = p.get("p14")
     spec = ExtractionSpec(fields=fields, rules=rules, multiple_records_per_image=True, **options)
     classes = {k:{i:v for i,v in d.items() if i in ("description","rules","fields")} for k,d in guide["classification"].items()}
+    column_map = [{"field_id": c["key"], "sheet": c["sheet"], "column_index": c["index"],
+                   "column_letter": get_column_letter(c["index"]), "header": c["header"],
+                   "format": c["format"], "zero_padded": c["zero_padded"], "order": n}
+                  for n, c in enumerate(columns)]
     return {**spec.model_dump(exclude_none=True), "guideline_revision":p["fingerprint"],"profile":p["project_id"],
+            "guideline_digest": p.get("digest") or p["guide"].get("digest"),
             "version":p["version"], "reference_sha256":p["reference"]["sha256"],"class_field":classification,
             "duplicate_policy":p["duplicate_policy"], "continuation_type":p["continuation_type"],
             "classes":classes, "examples":p["template"]["examples"], "exclusion_lists":guide["exclusion_lists"],
-            "conditional_fields":guide["conditional_fields"], "prefixes":guide["prefixes"]}
+            "conditional_fields":guide["conditional_fields"], "prefixes":guide["prefixes"],
+            "column_map": column_map, "sheets_layout": p["template"]["sheets"],
+            "rules_version": RULES_VERSION, "compiler_version": VERSION,
+            "p14": ({**p14_config,
+                     "series_id": p.get("series_id", ""),
+                     "batch_restricted_eligible": p14_042.is_batch_restricted_eligible(p.get("series_id", "")),
+                     "client_exception_confirmed": bool(p.get("client_exception_confirmed"))}
+                    if p14_config else None)}
 
 
 async def approve(service, pid, payload):
@@ -321,8 +360,21 @@ async def approve(service, pid, payload):
         raise ValueError("Confirm the selected project, warnings and column mappings.")
     draft = p["status"]=="review"
     p.update(payload.model_dump(exclude={"version"}))
-    extraction_spec(p)
+    if p.get("p14") and not str(p.get("series_id") or "").strip():
+        raise ValueError("Enter the batch/series ID before approval. It decides whether Mother Maiden Name, Header Language and Doctype may be keyed.")
+    spec = extraction_spec(p)
     p["status"] = "approved"
+    # Guidelines-as-code: write the deterministic rule table next to the cached spec.
+    # Key: (guideline_digest, compiler_version, reference_workbook_digest).
+    try:
+        digest = p.get("digest") or p.get("guide", {}).get("digest") or "unknown"
+        folder = service.settings.storage_dir / "projects" / VERSION / digest
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "validators.json").write_text(
+            json.dumps(build_rule_table(spec), ensure_ascii=False, sort_keys=True, indent=1), encoding="utf-8")
+        (folder / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, sort_keys=True, indent=1), encoding="utf-8")
+    except OSError:
+        pass
     if draft:
         async with service._db() as db:
             cur = await db.execute("UPDATE project_versions SET status='approved',profile_json=? WHERE project_id=? AND version=? AND status='review' AND version=(SELECT MAX(version) FROM project_versions WHERE project_id=?)",
@@ -346,11 +398,23 @@ async def launch(service, pid, payload):
     if len(payload.models) > cfg.max_approved_models:
         raise ValueError(f"Choose at most {cfg.max_approved_models} approved models.")
     verified = set(service.provider.verified_models())
-    if len(set(payload.models)) != len(payload.models) or any(m not in verified for m in payload.models):
+    eligible = set(service.router.eligible_models()) if hasattr(service, "router") else verified
+    if len(set(payload.models)) != len(payload.models) or any(m not in verified or m not in eligible for m in payload.models):
         raise ValueError("Choose distinct enabled models that passed a vision test.")
-    if p["guide"]["conditional_fields"] and not payload.series.strip():
+    p14_config = p.get("p14")
+    series_id = ""
+    if p14_config:
+        series_id = (payload.series_id or "").strip() or str(p.get("series_id") or "").strip()
+        if not series_id:
+            raise ValueError("Enter the batch/series ID. It decides whether Mother Maiden Name, Header Language and Doctype may be keyed.")
+    if p["guide"]["conditional_fields"] and not (payload.series.strip() or series_id):
         raise ValueError("Enter the batch series to evaluate conditional fields.")
     spec = extraction_spec(p)
+    if p14_config:
+        spec["p14"] = {**p14_config, "series_id": series_id,
+                       "batch_restricted_eligible": p14_042.is_batch_restricted_eligible(series_id),
+                       "client_exception_confirmed": bool(payload.client_exception_confirmed or p.get("client_exception_confirmed"))}
+        spec["series_id"] = series_id
     if payload.document_type and payload.document_type not in spec["classes"]:
         raise ValueError("Unknown document type.")
     path = original(service,"references",p["reference"])
@@ -359,7 +423,7 @@ async def launch(service, pid, payload):
     batch = str(uuid.uuid4())
     directory = service.settings.storage_dir / "batches" / batch
     spec["type_hint"] = payload.document_type
-    spec["series"] = payload.series.strip()
+    spec["series"] = series_id or payload.series.strip()
     spec["paid_usage_approved"] = payload.paid_usage_approved
     spec["routing"] = {
         "mode": payload.mode,
@@ -372,8 +436,8 @@ async def launch(service, pid, payload):
                                         (pid,payload.version)):
             raise ValueError("This project version was deleted. Select another project.")
         directory.mkdir(parents=True)
-        await db.execute("INSERT INTO batches(id,spec_id,template_path,template_json,status,external_authorized) VALUES(?,?,?,?,'queued',1)",
-                         (batch,pid,str(path),json.dumps(p["template"]["sheets"])))
+        await db.execute("INSERT INTO batches(id,spec_id,template_path,template_json,status,external_authorized,quota_policy) VALUES(?,?,?,?,'queued',1,?)",
+                         (batch,pid,str(path),json.dumps(p["template"]["sheets"]), payload.quota_policy or cfg.quota_exhaustion_policy))
         await db.execute("INSERT INTO batch_specs VALUES(?,?)",(batch,json.dumps(spec,ensure_ascii=False)))
         await db.execute("INSERT INTO project_batches VALUES(?,?,?,?,?,?)",(batch,pid,payload.version,payload.budget,json.dumps(payload.models),payload.series))
         await db.commit()
@@ -403,6 +467,27 @@ def inference_spec(spec, filename):
     if not active:
         raise ValueError("No active image fields.")
     rules = list(spec["rules"])
+    ordered = sorted(active, key=lambda f: (f.get("sheet") or "", f.get("column_index") or 0))
+    guide_lines = []
+    for field in ordered:
+        label = field.get("header") or field.get("output_column") or field["name"]
+        attrs = ["required" if field.get("required") else "optional", field.get("type") or "string"]
+        if field.get("format"):
+            attrs.append("format " + str(field["format"]))
+        if field.get("zero_pad_width"):
+            attrs.append("exactly " + str(field["zero_pad_width"]) + " digits with leading zeros")
+        if field.get("allowed_values"):
+            attrs.append("allowed values: " + ", ".join(str(v) for v in field["allowed_values"]))
+        if field.get("min") is not None:
+            attrs.append("min " + str(field["min"]))
+        if field.get("max") is not None:
+            attrs.append("max " + str(field["max"]))
+        if field.get("regex"):
+            attrs.append("pattern " + str(field["regex"]))
+        guide_lines.append((f'Field id "{field["name"]}" -> column {field.get("column_letter") or ""} '
+                            f'"{label}" ({"; ".join(attrs)}). {field.get("description", "")}').strip())
+    if guide_lines:
+        rules.append("Workbook column order. Return JSON keys as the field ids shown.\n" + "\n".join(guide_lines))
     rules.append("Use only visible image evidence. Return null for uncertain or missing values. Never fill from examples. Preserve order. Return each logical record once.")
     selected = [spec["type_hint"]] if spec.get("type_hint") else []
     if selected:
@@ -416,6 +501,8 @@ def inference_spec(spec, filename):
                           and not (len(r.split())>2 and all(norm(word) in field_words for word in r.split()))]
             if applicable:
                 rules.append("Only for "+kind+": "+"\n".join(applicable))
+    if spec.get("p14"):
+        rules.extend(p14_042.prompt_rules(spec))
     if spec["continuation_type"]:
         rules.append("For a continuation return just the visible fragment with its class. Never infer an earlier page.")
     example_rows = [r for r in spec["examples"] if not selected or r["kind"] in selected or not r["kind"]]
@@ -435,6 +522,7 @@ def inference_spec(spec, filename):
 
 def validate_evidence(row, spec):
     """Keep issues out of the client columns and never guess a correction."""
+    reasons = enforce_record(row, spec)
     issues = []
     uncertain = set(row.get("_uncertain", []))
     kind = row.get(spec["class_field"])
@@ -449,9 +537,6 @@ def validate_evidence(row, spec):
             row[key] = None
         if not isinstance(value,str):
             continue
-        if any(e["shape"].get(f["address"])==value for e in spec["examples"]) and value not in " ".join(row.get("_evidence",[])):
-            row[key] = None
-            issues.append("Possible copied example mask for "+key+".")
         if value.isdecimal() and len(value)<=4:
             # Month 13 occurs in historical calendars. Never force Gregorian normalization.
             if norm(key).endswith("day") and not 1<=int(value)<=31:
@@ -461,7 +546,9 @@ def validate_evidence(row, spec):
     if uncertain:
         issues.append("Uncertain fields: "+", ".join(sorted(uncertain)))
     if issues:
-        row["_unresolved_reason"]=" ".join(issues)
+        row["_unresolved_reason"]=(row.get("_unresolved_reason","")+" "+" ".join(issues)).strip()
+    if reasons:
+        row["_unresolved_reasons"]=list(dict.fromkeys([*(row.get("_unresolved_reasons") or []), *reasons]))
 
 def visual_bytes(service, p, index):
     images = p["guide"]["placements"]

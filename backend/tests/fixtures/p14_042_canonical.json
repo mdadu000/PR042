@@ -1,0 +1,959 @@
+[
+ {
+  "label": "Prefix",
+  "field_id": "SelfNamePrefix",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Given Name",
+  "field_id": "SelfGivenName",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Surname",
+  "field_id": "SelfSurname",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Suffix",
+  "field_id": "SelfNameSuffix",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Gender",
+  "field_id": "SelfGender",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Birth Day",
+  "field_id": "SelfBirthDay",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Birth Month",
+  "field_id": "SelfBirthMonth",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Birth Year",
+  "field_id": "SelfBirthYear",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Birth Place",
+  "field_id": "SelfBirthPlace",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Marriage Day",
+  "field_id": "SelfMarriageDay",
+  "scopes": [
+   "M",
+   "XM"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Marriage Month",
+  "field_id": "SelfMarriageMonth",
+  "scopes": [
+   "M",
+   "XM"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Marriage Year",
+  "field_id": "SelfMarriageYear",
+  "scopes": [
+   "M",
+   "XM"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Age at Marriage",
+  "field_id": "SelfMarriageAge",
+  "scopes": [
+   "M",
+   "XM"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Banns Day",
+  "field_id": "SelfMarriageBannsDay",
+  "scopes": [
+   "M",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Banns Month",
+  "field_id": "SelfMarriageBannsMonth",
+  "scopes": [
+   "M",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Banns Year",
+  "field_id": "SelfMarriageBannsYear",
+  "scopes": [
+   "M",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Age at Banns",
+  "field_id": "SelfMarriageBannsAge",
+  "scopes": [
+   "M",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Death Day",
+  "field_id": "SelfDeathDay",
+  "scopes": [
+   "D"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Death Month",
+  "field_id": "SelfDeathMonth",
+  "scopes": [
+   "D"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Death Year",
+  "field_id": "SelfDeathYear",
+  "scopes": [
+   "D"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Age at Death",
+  "field_id": "SelfDeathAge",
+  "scopes": [
+   "D"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Registration Day",
+  "field_id": "SelfVitalDay",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Registration Month",
+  "field_id": "SelfVitalMonth",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Registration Year",
+  "field_id": "SelfVitalYear",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Event Type",
+  "field_id": "RecordType",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Event Commune",
+  "field_id": "SelfVitalCity",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Entry Number",
+  "field_id": "EntryNumber",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Father Prefix",
+  "field_id": "FatherNamePrefix",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Given Name",
+  "field_id": "FatherGivenName",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Surname",
+  "field_id": "FatherSurname",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Suffix",
+  "field_id": "FatherNameSuffix",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Age",
+  "field_id": "FatherResidenceAge",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Birth Place",
+  "field_id": "FatherBirthPlace",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Deceased Father",
+  "field_id": "FatherIsDeceased",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Death Day",
+  "field_id": "FatherDeathDay",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Death Month",
+  "field_id": "FatherDeathMonth",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Death Year",
+  "field_id": "FatherDeathYear",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Father Death Place",
+  "field_id": "FatherDeathPlace",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Prefix",
+  "field_id": "MotherNamePrefix",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Given Name",
+  "field_id": "MotherGivenName",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Maiden Name",
+  "field_id": "MotherMaidenName",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Surname",
+  "field_id": "MotherSurname",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Suffix",
+  "field_id": "MotherNameSuffix",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Age",
+  "field_id": "MotherResidenceAge",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Birth Place",
+  "field_id": "MotherBirthPlace",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Deceased Mother",
+  "field_id": "MotherIsDeceased",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Death Day",
+  "field_id": "MotherDeathDay",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Death Month",
+  "field_id": "MotherDeathMonth",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Death Year",
+  "field_id": "MotherDeathYear",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Mother Death Place",
+  "field_id": "MotherDeathPlace",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 3
+ },
+ {
+  "label": "Spouse Prefix",
+  "field_id": "SpouseNamePrefix",
+  "scopes": [
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Given Name",
+  "field_id": "SpouseGivenName",
+  "scopes": [
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Surname",
+  "field_id": "SpouseSurname",
+  "scopes": [
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Suffix",
+  "field_id": "SpouseNameSuffix",
+  "scopes": [
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Gender",
+  "field_id": "SpouseGender",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Birth Day",
+  "field_id": "SpouseBirthDay",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Birth Month",
+  "field_id": "SpouseBirthMonth",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Birth Year",
+  "field_id": "SpouseBirthYear",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Birth Place",
+  "field_id": "SpouseBirthPlace",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Age at Marriage",
+  "field_id": "SpouseMarriageAge",
+  "scopes": [
+   "M",
+   "XM"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Age at Banns",
+  "field_id": "SpouseMarriageBannsAge",
+  "scopes": [
+   "M",
+   "XN"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Deceased Spouse",
+  "field_id": "SpouseIsDeceased",
+  "scopes": [
+   "D"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Death Day",
+  "field_id": "SpouseDeathDay",
+  "scopes": [
+   "D"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Death Month",
+  "field_id": "SpouseDeathMonth",
+  "scopes": [
+   "D"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Death Year",
+  "field_id": "SpouseDeathYear",
+  "scopes": [
+   "D"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Death Place",
+  "field_id": "SpouseDeathPlace",
+  "scopes": [
+   "D"
+  ],
+  "priority": 2
+ },
+ {
+  "label": "Spouse Father Prefix",
+  "field_id": "FatherInLawNamePrefix",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Given Name",
+  "field_id": "FatherInLawGivenName",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Surname",
+  "field_id": "FatherInLawSurname",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Suffix",
+  "field_id": "FatherInLawNameSuffix",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Age",
+  "field_id": "FatherInLawResidenceAge",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Birth Place",
+  "field_id": "FatherInLawBirthPlace",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Deceased Spouse Father",
+  "field_id": "FatherInLawIsDeceased",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Death Day",
+  "field_id": "FatherInLawDeathDay",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Death Month",
+  "field_id": "FatherInLawDeathMonth",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Death Year",
+  "field_id": "FatherInLawDeathYear",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Father Death Place",
+  "field_id": "FatherInLawDeathPlace",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Prefix",
+  "field_id": "MotherInLawNamePrefix",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Given Name",
+  "field_id": "MotherInLawGivenName",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Surname",
+  "field_id": "MotherInLawSurname",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Suffix",
+  "field_id": "MotherInLawNameSuffix",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Age",
+  "field_id": "MotherInLawResidenceAge",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Birth Place",
+  "field_id": "MotherInLawBirthPlace",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Deceased Spouse Mother",
+  "field_id": "MotherInLawIsDeceased",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Death Day",
+  "field_id": "MotherInLawDeathDay",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Death Month",
+  "field_id": "MotherInLawDeathMonth",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Death Year",
+  "field_id": "MotherInLawDeathYear",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Spouse Mother Death Place",
+  "field_id": "MotherInLawDeathPlace",
+  "scopes": [
+   "M",
+   "XM",
+   "XN"
+  ],
+  "priority": 4
+ },
+ {
+  "label": "Header Language",
+  "field_id": "HeaderLanguage",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN"
+  ],
+  "priority": 1
+ },
+ {
+  "label": "Doctype",
+  "field_id": "Notes",
+  "scopes": [
+   "B",
+   "M",
+   "D",
+   "XM",
+   "XN",
+   "O"
+  ],
+  "priority": 1
+ }
+]

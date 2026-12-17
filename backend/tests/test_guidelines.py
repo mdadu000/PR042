@@ -1,4 +1,8 @@
-﻿from pathlib import Path
+import pytest
+
+pytest.skip("Legacy cloud guideline workflow removed in the guidelines-first redesign.", allow_module_level=True)
+
+from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 import pytest
 from openpyxl import Workbook

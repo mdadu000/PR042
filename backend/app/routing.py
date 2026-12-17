@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from .capacity import Capacity, Controller, account
 from .provider import ProviderError, single_attempt
+from .schemas import UnexpectedField
 
 
 class BudgetReached(ProviderError):
@@ -16,9 +17,44 @@ class BudgetReached(ProviderError):
 
 
 class Standby(ProviderError):
-    def __init__(self, until, reason):
+    def __init__(self, until, reason, failures=None):
         self.until = until
+        self.failures = list(failures or [])
         super().__init__(reason, attempts=0)
+
+
+class AllProvidersUnavailable(ProviderError):
+    """No configured provider can serve this document within MAX_QUOTA_WAIT_SECONDS."""
+
+    def __init__(self, failures, until=None):
+        self.failures = list(failures or [])
+        self.until = until
+        rows = "; ".join(f"{f['provider']}: {f['reason']}" for f in self.failures) or "no eligible provider"
+        super().__init__("all_providers_unavailable (" + rows + ")", attempts=0)
+
+
+def failure_reason(error):
+    """Short machine-readable reason for the per-document failure list."""
+    if error is None:
+        return "invalid_output"
+    code = getattr(error, "status_code", None)
+    if code == 200:
+        return "invalid_output"
+    if code == 402:
+        return "billing"
+    if getattr(error, "quota_exhausted", False):
+        return "quota_exhausted"
+    if code == 429:
+        return "rate_limited"
+    if code in (401, 403):
+        return "auth_error"
+    if code in (400, 404, 422):
+        return "request_error"
+    if code is not None and code >= 500:
+        return "server_error"
+    if code is None:
+        return "timeout_or_connection"
+    return "provider_error"
 
 
 @dataclass
@@ -50,6 +86,8 @@ async def migrate(db):
         CREATE INDEX IF NOT EXISTS request_window ON requests(at);
         CREATE INDEX IF NOT EXISTS request_document ON requests(document_id);
         CREATE TABLE IF NOT EXISTS routing_wait(batch_id TEXT PRIMARY KEY, until REAL, reason TEXT);
+        CREATE TABLE IF NOT EXISTS quota_events(id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT, provider TEXT, model TEXT, kind TEXT, detail_json TEXT, at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS quota_events_batch ON quota_events(batch_id, at);
     """)
 
 
@@ -61,6 +99,7 @@ class Router:
         self.capacity = Capacity(self.cfg)
         self.history = defaultdict(History)
         self.active = Counter()
+        self.penalty = defaultdict(float)
         self.changed = asyncio.Condition()
 
     async def restore(self, db):
@@ -73,9 +112,38 @@ class Router:
             self.history[model].assigned += 1
             self.history[model].update(state,ms/1000)
 
+    def configured_providers(self):
+        if hasattr(self.service.provider, "configured_providers"):
+            return list(self.service.provider.configured_providers())
+        verified = self.service.provider.verified_models() if hasattr(self.service.provider, "verified_models") else []
+        return list(dict.fromkeys(m.split(":", 1)[0] for m in verified))
+
+    def eligible_models(self):
+        """Models from configured providers only. Never includes an unconfigured key."""
+        verified = self.service.provider.verified_models() if hasattr(self.service.provider, "verified_models") else []
+        configured = set(self.configured_providers())
+        return [m for m in verified if m.split(":", 1)[0] in configured]
+
+    def priority_rank(self, model):
+        order = [p.strip().lower() for p in (self.cfg.provider_priority or "").split(",") if p.strip()]
+        provider = model.split(":", 1)[0]
+        return order.index(provider) if provider in order else 99
+
+    def provider_cap(self):
+        """Per-provider in-flight cap; 0 splits MAX_CONCURRENCY across configured providers."""
+        if self.cfg.provider_max_concurrency:
+            return self.cfg.provider_max_concurrency
+        configured = max(1, len(self.configured_providers()))
+        return max(1, int(self.cfg.max_concurrency) // configured)
+
+    def provider_inflight(self, provider):
+        return sum(n for key, n in self.active.items() if key.split(":", 1)[0] == provider)
+
     def score(self, model, options, headroom, difficult):
         h = self.history[model]
         busy = self.active[model]
+        provider = model.split(":", 1)[0]
+        provider_busy = max(0, self.provider_inflight(provider) - busy)
         if not options.get("automatic",True):
             return -h.assigned
         accuracy = self.cfg.model_field_accuracy.get(model, .75)
@@ -87,7 +155,13 @@ class Router:
         speed = (mean/max(.001, h.latency or mean))**(.2 if strong else .65)
         # Explore unused lanes, then let fast healthy lanes refill independently.
         exploration = 2 if h.assigned == 0 and not strong else 1
-        return exploration*quality*speed*(.75+.25*headroom)/(1+busy)**1.5
+        # Busyness penalty: in-flight calls on the model and on its provider.
+        busy_factor = (1+busy)**1.5 * (1+0.5*provider_busy)
+        # A model/provider that just returned 429 or failed is heavily penalised.
+        last_failure = max(self.penalty.get(model, 0.0), self.penalty.get(provider, 0.0))
+        recent = time.time() - last_failure < 60 if last_failure else False
+        penalty = 0.05 if recent else 1.0
+        return exploration*quality*speed*(.75+.25*headroom)/busy_factor*penalty
 
     async def reserve(self, models, estimate, options, doc=None, kind="project", difficult=False):
         mode = options.get("mode","maximum")
@@ -104,19 +178,27 @@ class Router:
                                 "FROM batches JOIN project_batches ON id=batch_id WHERE id=?", (bid,bid)))[0]
                             if status in ("paused","cancelled") or used >= budget:
                                 raise BudgetReached("Batch paused or request budget reached. Increase the cap before resuming.", attempts=0)
+                            if status == "paused_quota":
+                                raise Standby(0, "Batch paused after a provider quota limit.")
                             if status == "waiting":
                                 raise Standby(0, "Waiting for an eligible model.")
                         now = time.time()
                         snapshot = await self.capacity.snapshot(db,now)
                         choices, waiting = {}, []
+                        cap = self.provider_cap()
                         for key in models:
+                            provider = key.split(":", 1)[0]
+                            if cap and self.provider_inflight(provider) >= cap:
+                                waiting.append((0, f"{provider} concurrency cap reached", key))
+                                continue
                             until,reason,room = self.capacity.check(snapshot,key,estimate,mode,kind=="probe")
                             if until is None:
                                 choices[key] = self.score(key,options,room,difficult)
                             else:
-                                waiting.append((until,reason))
+                                waiting.append((until,reason,key))
                         if choices:
-                            model = max(choices,key=choices.get)
+                            # Adaptive score first; PROVIDER_PRIORITY breaks ties.
+                            model = max(choices,key=lambda k: (choices[k], -self.priority_rank(k)))
                             row = await db.execute(
                                 "INSERT INTO requests(batch_id,document_id,model,state,at,reserved_tokens,kind) "
                                 "VALUES(?,?,?,'started',?,?,?)", (bid,doc["id"] if doc else None,model,now,estimate,kind))
@@ -125,12 +207,21 @@ class Router:
                             if doc:
                                 self.history[model].assigned += 1
                             return row.lastrowid,model
-                        until,reason = min(waiting,default=(float("inf"),"No approved model has a valid vision check."))
+                        until,reason = min(((u, r) for u, r, _ in waiting),
+                                           default=(float("inf"), "No approved model has a valid vision check."))
+                        if doc and kind == "project":
+                            windows = [(u, r, k) for u, r, k in waiting if "window full" in r and math.isfinite(u)]
+                            if windows:
+                                u, r, k = min(windows)
+                                await db.execute("INSERT INTO quota_events(batch_id,provider,model,kind,detail_json,at) VALUES(?,?,?,?,?,?)",
+                                                 (bid, account(k), k, "local_window",
+                                                  json.dumps({"until": u, "reason": r}), time.time()))
+                                await db.commit()
                         if until:
                             raise Standby(until,reason)
                 await self.changed.wait()
 
-    async def trip(self, db, model, error):
+    async def trip(self, db, model, error, batch_id=None):
         code = error.status_code
         daily = error.quota_exhausted or code == 402
         scopes = [model]
@@ -138,27 +229,37 @@ class Router:
             scopes = [account(model)]
             if code != 401:
                 scopes += list(self.capacity.scopes(model)[2:])
+        until = 0
         for scope in scopes:
             rows = await db.execute_fetchall("SELECT strikes,until,reason FROM cooldowns WHERE provider=?", (scope,))
             strikes = min(10, (rows[0][0] if rows else 0)+1)
             delay = max(error.retry_after, 2**strikes+random.random())
-            reason = f"{scope} HTTP {code}" if code else f"{scope} timeout or connection error"
+            kind = "billing" if code == 402 else ("quota_exhausted" if daily else "rate_limited")
+            reason = f"{scope} HTTP {code} {kind}" if code else f"{scope} timeout or connection error"
             if code in (401,403):
-                reason += " - check credential and model permissions"
+                reason = f"{scope} HTTP {code} auth_error - check credential and model permissions"
                 if strikes >= 2:
                     delay,reason = float("inf"), "Disabled - "+reason+". Verify again after fixing access."
             elif daily:
                 delay = max(delay,86400)
-                reason = f"{scope} daily quota or credits exhausted"
+                reason = f"{scope} daily quota or credits exhausted ({kind})"
             elif code in (400,404,422):
                 delay = max(delay,300)
             elif code == 200:
                 reason = f"{scope} invalid or truncated structured output"
+            elif code in (408, 504):
+                reason = f"{scope} HTTP {code} timeout"
             until = time.time()+delay
             if rows and rows[0][1] > until:
                 until, reason = rows[0][1], rows[0][2]
             await db.execute("INSERT OR REPLACE INTO cooldowns(provider,until,strikes,reason) VALUES(?,?,?,?)",
                              (scope,until,strikes,reason))
+        if daily or code == 429:
+            detail = {"http": code, "retry_after": getattr(error, "retry_after", 0),
+                      "until": until if math.isfinite(until) else None, "reason": reason,
+                      "provider": account(model), "model": model}
+            await db.execute("INSERT INTO quota_events(batch_id,provider,model,kind,detail_json,at) VALUES(?,?,?,?,?,?)",
+                             (batch_id, account(model), model, kind, json.dumps(detail), time.time()))
 
     async def finish(self, request, model, elapsed, state, response, error, kind):
         usage = response.get("usage") or {}
@@ -177,7 +278,10 @@ class Router:
                         await db.execute("INSERT INTO usage(model,prompt_tokens,completion_tokens,provider,latency_ms) VALUES(?,?,?,?,?)",
                                          (model.partition(":")[2],prompt,completion,account(model),round(1000*elapsed)))
                     if error or state == "invalid":
-                        await self.trip(db,model,error or ProviderError("Invalid structure",status_code=200))
+                        self.penalty[model] = time.time()
+                        self.penalty[account(model)] = time.time()
+                        row = await db.execute_fetchall("SELECT batch_id FROM requests WHERE id=?", (request,))
+                        await self.trip(db,model,error or ProviderError("Invalid structure",status_code=200), row[0][0] if row else None)
                     elif response:
                         await db.execute("DELETE FROM cooldowns WHERE provider IN (?,?) AND (until<=? OR (? AND reason LIKE 'Disabled%'))",
                                          (model,account(model),time.time(),kind=="probe" and state=="ok"))
@@ -238,9 +342,15 @@ async def routed(service, doc, image, mime, spec, validate, fields, options=None
     estimate = reservation(cfg,image,spec)
     readable = last = None
     attempted = []
+    failures = []
+    max_attempts = max(1, min(cfg.max_failover_attempts, len(pool) or 1))
 
     def evaluate(response):
-        records = validate(response)
+        try:
+            records = validate(response)
+        except UnexpectedField:
+            # Fields outside the approved specification are rejected, never stored.
+            return "unresolved", [{"_unresolved_reason": "unexpected_field"}]
         issue = any(r.get("_unresolved_reason") or service._required_missing(fields,r) for r in records)
         return ("unresolved" if issue else "ok"),records
 
@@ -256,11 +366,18 @@ async def routed(service, doc, image, mime, spec, validate, fields, options=None
         except (BudgetReached, Standby) as exc:
             if readable:
                 return readable
+            if isinstance(exc, Standby) and not attempted:
+                until = exc.until
+                if until is None or not math.isfinite(until) or until - time.time() > cfg.max_quota_wait_seconds:
+                    raise AllProvidersUnavailable(failures, until) from None
+                raise
             if isinstance(exc, BudgetReached) or not attempted:
                 raise
             break
         except ProviderError as exc:
             last = exc
+            failed = attempted[-1] if attempted else "unknown"
+            failures.append({"provider": account(failed), "model": failed, "reason": failure_reason(exc)})
         else:
             if records is not None and readable and readable[1] is not None:
                 original = readable[1]
@@ -274,8 +391,10 @@ async def routed(service, doc, image, mime, spec, validate, fields, options=None
                 return result,records,model
             if not readable or readable[1] is None:
                 readable = result,records,model
+            elif state == "invalid":
+                failures.append({"provider": account(model), "model": model, "reason": "invalid_output"})
         remaining.remove(attempted[-1])
-        if not fallback or len(attempted) >= max(2,cfg.max_retries+1):
+        if not fallback or len(attempted) >= max_attempts:
             break
     if readable:
         return readable
@@ -285,7 +404,10 @@ async def routed(service, doc, image, mime, spec, validate, fields, options=None
     async with service._db() as db:
         snapshot = await service.router.capacity.snapshot(db,time.time())
     waits = [service.router.capacity.check(snapshot,m,estimate,options.get("mode","maximum"))[:2] for m in pool]
-    until,why = min(((u or 0,r) for u,r in waits),default=(float("inf"),"Verify an approved vision model."))
+    until,why = min(((u if u is not None else 0,r) for u,r in waits),default=(float("inf"),"Verify an approved vision model."))
     if not until and not fallback and last:
         raise last
-    raise Standby(until or time.time()+1, why or "Retrying unsuccessful requests")
+    now = time.time()
+    if until and (not math.isfinite(until) or until - now > cfg.max_quota_wait_seconds):
+        raise AllProvidersUnavailable(failures, until if math.isfinite(until) else None)
+    raise Standby(until or now+1, why or "Retrying unsuccessful requests", failures=failures)
