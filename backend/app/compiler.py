@@ -10,6 +10,7 @@ from pathlib import Path
 from defusedxml import ElementTree as ET
 from openpyxl.utils import column_index_from_string, get_column_letter
 
+from .documents import BOOKS, read_document
 from .guidelines import inspect_xlsx_guideline, NS_MAIN
 from .schemas import ExtractionSpec
 
@@ -59,30 +60,26 @@ def text_key(text):
     return hashlib.sha256(("text:" + text).encode()).hexdigest()
 
 
+def split_projects(text):
+    blocks, common = {}, []
+    active = common
+    for line in text.splitlines():
+        refs = CODE.findall(line) if re.match(r"^\s*#*\s*(?:project|specification)\b", line, re.I) else []
+        if len(refs)>1:
+            raise ValueError("Separate project headings are required for a text guideline.")
+        if refs:
+            active = blocks.setdefault(refs[0].upper(), [])
+        else:
+            active.append(line)
+    return blocks, common
+
+
 def inspect_source(path, name, settings):
     suffix = Path(name).suffix.lower()
-    if suffix in (".txt", ".md", ".json"):
-        text = path.read_text(encoding="utf-8-sig")
-        if len(text) > settings.max_guideline_text_chars:
-            raise ValueError("Guideline text exceeds the configured limit.")
-        spec = ExtractionSpec.model_validate_json(text).model_dump(exclude_none=True) if suffix == ".json" else None
-        if not text.strip():
-            raise ValueError("Empty guideline.")
-        blocks = {}
-        if not spec:
-            owner = None
-            for line in text.splitlines():
-                refs = CODE.findall(line) if re.match(r"^\s*#*\s*(?:project|specification)\b", line, re.I) else []
-                if len(refs)>1:
-                    raise ValueError("Separate project headings are required for a text guideline.")
-                if refs:
-                    owner = refs[0].upper()
-                    blocks.setdefault(owner, [])
-                elif owner:
-                    blocks[owner].append(line)
-        return {"text": text, "structured": spec, "projects": list(blocks), "blocks":blocks, "sections": [text]}
-    if suffix != ".xlsx":
-        raise ValueError("Select an XLSX, TXT, Markdown or extraction JSON guideline.")
+    if suffix not in BOOKS:
+        data=read_document(path,name,settings,settings.storage_dir/"projects"/VERSION/"media")
+        blocks, common=split_projects(data["text"]) if not data["structured"] else ({},[])
+        return {**data,"projects":list(blocks),"blocks":blocks,"common":common}
     with tempfile.TemporaryDirectory(dir=settings.storage_dir) as work:
         inspection = inspect_xlsx_guideline(path, Path(work), settings)
     # Read fill IDs for conditional keying rules, without loading embedded bitmaps into openpyxl.
@@ -263,6 +260,15 @@ def checkpoint_parts(source, saved, isolated):
 
 
 def compile_guide(source, selected, saved):
+    if "documents" in source:
+        parts = []
+        for document in source["documents"]:
+            local_projects = document.get("projects", [])
+            local_selected = selected if selected in local_projects else (
+                local_projects[0] if len(local_projects) == 1 else "")
+            parts.append((document["name"], compile_guide(document["source"], local_selected,
+                                                          document.get("saved", []))))
+        return merge_guides(parts)
     defs, validations, classes, notes, refs = {}, {}, {}, [], []
     rules, warnings, visuals, exclusions, highlights, prefixes = [], [], [], [], [], []
     policies = {}
@@ -274,18 +280,91 @@ def compile_guide(source, selected, saved):
                 item["description"] = description
             item.update(attrs)
     if "text" in source:
-        data = source["structured"] or {}
+        data = source.get("structured") or {}
+        warnings.extend(source.get("warnings",[]))
+        if len(source["projects"])<=1:
+            visuals = [{k:v for k,v in item.items() if k!="context"} for item in source.get("visuals",[])]
+        elif source.get("visuals"):
+            warnings.append("Check the original for visuals that could not be safely assigned to one project.")
         for field in data.get("fields", []):
             defs[field["name"]] = field
-        rules = data.get("rules", []) if data else source.get("blocks",{}).get(selected,source["text"].splitlines())
-        if not rules and not defs:
+        schema = data.get("extraction_schema", data.get("schema", data))
+        if not data.get("fields") and isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+            required = set(schema.get("required", []))
+            for name, attrs in schema["properties"].items():
+                if not isinstance(attrs, dict):
+                    continue
+                field_type = attrs.get("type", "string")
+                if isinstance(field_type, list):
+                    field_type = next((item for item in field_type if item != "null"), "string")
+                defs[name] = {"name": name, "description": attrs.get("description", ""),
+                              "type": field_type, "required": name in required}
+        policies = {k:data[k] for k in ("language_policy","missing_value","adjacent_record_key",
+                                        "allow_empty_records","dictionaries") if k in data}
+        if data:
+            rules = list(data.get("rules",[]))
+            for exclusion in data.get("exclusion_lists",[]):
+                if not isinstance(exclusion,dict) or not isinstance(exclusion.get("values"),list):
+                    raise ValueError("Each exclusion list must contain an array of values.")
+                exclusions.append(exclusion)
+        else:
+            blocks = source.get("blocks",{})
+            lines = source.get("common",[])+blocks.get(selected,[]) if blocks else source["text"].splitlines()
+            table = []
+            current_class = None
+            for raw in lines:
+                line = re.sub(r"^#{1,6}\s+|^[-*?]\s+","",raw.strip()).strip()
+                if not line:
+                    table = []
+                    continue
+                parts = [v.strip().strip("*") for v in line.strip("|").split("|")]
+                label = norm(parts[0])
+                if len(parts)>1:
+                    if all(re.fullmatch(r"[-: ]*",v) for v in parts):
+                        continue
+                    if label in ("fieldlabel","field","fieldname","column","header","attribute","name"):
+                        table = parts
+                        continue
+                    if table:
+                        attrs = {norm(k):v for k,v in zip(table,parts) if v}
+                        description = " ".join(v if i==1 else f"{table[i]}: {v}" if i<len(table) else v
+                                               for i,v in enumerate(parts[1:],1) if v)
+                        options = {}
+                        if norm(attrs.get("required","")) in ("yes","true","required","y","1"):
+                            options["required"]=True
+                        if attrs.get("format"):
+                            options["format"]=attrs["format"]
+                        if attrs.get("fieldname") and norm(table[0])=="fieldlabel":
+                            options["alias"]=attrs["fieldname"]
+                        define(parts[0],description,**options)
+                        validations[parts[0]]=attrs
+                        if current_class:
+                            classes[current_class]["fields"].append(parts[0])
+                        continue
+                else:
+                    table=[]
+                pair = re.fullmatch(r"([^:]{1,90}):\s*(.+)",line)
+                if pair:
+                    field = pair[1].strip("* ")
+                    value = pair[2].strip("* ")
+                    if norm(field) in ("documenttype","recordtype","classification","doctype"):
+                        current_class=value
+                        classes.setdefault(value,{"description":value,"rules":[],"fields":[],"examples":[]})
+                        continue
+                    if norm(field) in ("excludefilenameprefixes","excludeprefixes","excludedfilenameprefixes"):
+                        exclusions.append({"name":field,"match_mode":"filename_prefix","leading_zero_policy":"exact",
+                                           "values":[x.strip() for x in re.split("[,;]",value) if x.strip()]})
+                        continue
+                    if norm(field) not in ("rules","rule","instructions","note","notes","example","examples"):
+                        define(field,value)
+                        if current_class:
+                            classes[current_class]["fields"].append(field)
+                if current_class:
+                    classes[current_class]["rules"].append(line)
+                else:
+                    rules.append(line)
+        if not any((rules,defs,classes,exclusions)):
             raise ValueError("No instructions in this section.")
-        policies = {k: data[k] for k in ("language_policy", "missing_value", "adjacent_record_key",
-                                        "allow_empty_records", "dictionaries") if k in data}
-        for line in rules:
-            m = re.fullmatch(r"([^:]{1,70}):\s*(.+)", line)
-            if m and not data:
-                define(m[1], m[2])
     else:
         scoped, isolated, warnings = scoped_rows(source, selected)
         warnings.extend(source["warnings"])
@@ -366,11 +445,57 @@ def compile_guide(source, selected, saved):
             warnings.append("Confirm conditional fields "+", ".join(highlights)+" and batch prefixes "+", ".join(prefixes)+".")
         if len(source["projects"])>1:
             warnings.append("Only scoped sections are active. Excluded or unassigned sheets: "+", ".join(k for k in source["rows"] if k not in scoped))
-        if not defs and not classes and not rules:
+        if not defs and not classes and not rules and not exclusions and not visuals:
             raise ValueError("No extraction instructions found in the selected project.")
     return {"definitions": defs, "classification": classes, "validation": validations, "rules": unique(rules),
             "warnings": unique(warnings), "placements": visuals, "checkpoints": refs, "exclusion_lists": exclusions,
             "conditional_fields": highlights if notes else [], "prefixes": prefixes, "policies": policies}
+
+
+def merge_guides(parts):
+    """Combine independent guideline sources while retaining and flagging conflicts."""
+    merged = {"definitions": {}, "classification": {}, "validation": {}, "rules": [],
+              "warnings": [], "placements": [], "checkpoints": [], "exclusion_lists": [],
+              "conditional_fields": [], "prefixes": [], "policies": {}}
+    for name, part in parts:
+        for label, definition in part["definitions"].items():
+            old = merged["definitions"].get(label)
+            if old and old != definition:
+                merged["warnings"].append(f"Conflicting definitions for {label} in {name}; review both source documents.")
+                descriptions = unique([old.get("description", ""), definition.get("description", "")])
+                merged["definitions"][label] = {**old, **definition,
+                    "description": "\n".join(descriptions)}
+            else:
+                merged["definitions"][label] = definition
+        for label, classification in part["classification"].items():
+            if label in merged["classification"]:
+                old = merged["classification"][label]
+                merged["classification"][label] = {
+                    **old, **classification,
+                    "rules": unique(old.get("rules", []) + classification.get("rules", [])),
+                    "fields": unique(old.get("fields", []) + classification.get("fields", [])),
+                }
+            else:
+                merged["classification"][label] = classification
+        for label, validation in part["validation"].items():
+            if label in merged["validation"] and merged["validation"][label] != validation:
+                merged["warnings"].append(f"Conflicting validation rules for {label} in {name}; review both source documents.")
+            merged["validation"].setdefault(label, validation)
+        merged["rules"].extend(part["rules"])
+        merged["warnings"].extend(f"{name}: {warning}" for warning in part["warnings"])
+        merged["placements"].extend(part["placements"])
+        merged["checkpoints"].extend({**checkpoint, "source": name} for checkpoint in part["checkpoints"])
+        merged["exclusion_lists"].extend(part["exclusion_lists"])
+        merged["conditional_fields"].extend(part["conditional_fields"])
+        merged["prefixes"].extend(part["prefixes"])
+        for key, value in part["policies"].items():
+            if key in merged["policies"] and merged["policies"][key] != value:
+                merged["warnings"].append(f"Conflicting {key} policies in {name}; review before approval.")
+            else:
+                merged["policies"][key] = value
+    for key in ("rules", "warnings", "conditional_fields", "prefixes"):
+        merged[key] = unique(merged[key])
+    return merged
 
 
 def suggest_columns(guide, reference):

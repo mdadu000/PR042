@@ -1,0 +1,314 @@
+{
+  "checks": [
+    {
+      "model": "nvidia:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "valid": false,
+      "http": 429,
+      "attempts": 0,
+      "latency_ms": 213
+    },
+    {
+      "model": "nvidia:z-ai/glm-5.3-flash",
+      "valid": false,
+      "http": 429,
+      "attempts": 0,
+      "latency_ms": 216
+    },
+    {
+      "model": "nvidia:thinkingmachines/inkling-2-mini",
+      "task": "vision",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 2939,
+      "matched": 12,
+      "fields": 12
+    },
+    {
+      "model": "nvidia:qwen/qwen4-35b-a3b",
+      "task": "vision",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 3437,
+      "matched": 12,
+      "fields": 12
+    },
+    {
+      "model": "gemini:gemini-3.5-flash-lite",
+      "task": "vision",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 3449,
+      "matched": 12,
+      "fields": 12
+    },
+    {
+      "model": "gemini:gemini-3.8-flash",
+      "valid": false,
+      "http": 503,
+      "attempts": 1,
+      "latency_ms": 4132
+    },
+    {
+      "model": "groq:qwen/qwen3.8-27b",
+      "task": "vision",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 4164,
+      "matched": 12,
+      "fields": 12
+    },
+    {
+      "model": "groq:openai/gpt-oss-120b",
+      "task": "text",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 5238
+    },
+    {
+      "model": "groq:openai/gpt-oss-20b",
+      "task": "text",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 6310
+    },
+    {
+      "model": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "task": "vision",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 18071,
+      "matched": 12,
+      "fields": 12
+    },
+    {
+      "model": "nvidia:thinkingmachines/inkling-2-small",
+      "valid": false,
+      "http": null,
+      "attempts": 1,
+      "latency_ms": 50225
+    },
+    {
+      "model": "nvidia-parse:nvidia/nemotron-3.5-parse",
+      "task": "parse",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 3283
+    },
+    {
+      "model": "nvidia:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "task": "vision",
+      "valid": true,
+      "http": 200,
+      "latency_ms": 21049,
+      "matched": 12,
+      "fields": 12
+    },
+    {
+      "model": "nvidia:z-ai/glm-5.3-flash",
+      "valid": false,
+      "http": null,
+      "attempts": 1,
+      "latency_ms": 50032
+    }
+  ],
+  "seconds": 52.808,
+  "counts": {
+    "queued": 1,
+    "processing": 0,
+    "complete": 5,
+    "failed": 0,
+    "unresolved": 0,
+    "cancelled": 0,
+    "excluded": 0
+  },
+  "scores": [
+    {
+      "image": "it_print",
+      "expected": 1,
+      "returned": 0,
+      "exact": 0,
+      "fields": 4
+    },
+    {
+      "image": "fr_script",
+      "expected": 1,
+      "returned": 1,
+      "exact": 4,
+      "fields": 4
+    },
+    {
+      "image": "es_script",
+      "expected": 1,
+      "returned": 1,
+      "exact": 4,
+      "fields": 4
+    },
+    {
+      "image": "degraded_low_contrast",
+      "expected": 1,
+      "returned": 1,
+      "exact": 4,
+      "fields": 4
+    },
+    {
+      "image": "it_multiple_records",
+      "expected": 2,
+      "returned": 2,
+      "exact": 8,
+      "fields": 8
+    },
+    {
+      "image": "fr_multiple_records",
+      "expected": 2,
+      "returned": 2,
+      "exact": 8,
+      "fields": 8
+    }
+  ],
+  "attempts": [
+    {
+      "kind": "probe",
+      "model": "nvidia:qwen/qwen4-35b-a3b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 3385,
+      "total_tokens": 2059
+    },
+    {
+      "kind": "probe",
+      "model": "nvidia:thinkingmachines/inkling-2-mini",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 2710,
+      "total_tokens": 2090
+    },
+    {
+      "kind": "probe",
+      "model": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 17860,
+      "total_tokens": 3512
+    },
+    {
+      "kind": "probe",
+      "model": "nvidia:thinkingmachines/inkling-2-small",
+      "state": "failed",
+      "http": null,
+      "latency_ms": 50009,
+      "total_tokens": null
+    },
+    {
+      "kind": "probe",
+      "model": "gemini:gemini-3.5-flash-lite",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 3178,
+      "total_tokens": 1560
+    },
+    {
+      "kind": "probe",
+      "model": "gemini:gemini-3.8-flash",
+      "state": "failed",
+      "http": 503,
+      "latency_ms": 3853,
+      "total_tokens": null
+    },
+    {
+      "kind": "probe",
+      "model": "groq:qwen/qwen3.8-27b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 1202,
+      "total_tokens": 1644
+    },
+    {
+      "kind": "probe",
+      "model": "groq:openai/gpt-oss-120b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 1804,
+      "total_tokens": 759
+    },
+    {
+      "kind": "probe",
+      "model": "groq:openai/gpt-oss-20b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 1073,
+      "total_tokens": 918
+    },
+    {
+      "kind": "probe",
+      "model": "nvidia-parse:nvidia/nemotron-3.5-parse",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 3256,
+      "total_tokens": null
+    },
+    {
+      "kind": "project",
+      "model": "gemini:gemini-3.5-flash-lite",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 2691,
+      "total_tokens": 1357
+    },
+    {
+      "kind": "project",
+      "model": "groq:qwen/qwen3.8-27b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 1456,
+      "total_tokens": 2456
+    },
+    {
+      "kind": "project",
+      "model": "nvidia:qwen/qwen4-35b-a3b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 1841,
+      "total_tokens": 1473
+    },
+    {
+      "kind": "project",
+      "model": "nvidia:thinkingmachines/inkling-2-mini",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 1550,
+      "total_tokens": 1440
+    },
+    {
+      "kind": "project",
+      "model": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "state": "failed",
+      "http": null,
+      "latency_ms": 50005,
+      "total_tokens": null
+    },
+    {
+      "kind": "project",
+      "model": "groq:qwen/qwen3.8-27b",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 663,
+      "total_tokens": 1332
+    },
+    {
+      "kind": "probe",
+      "model": "nvidia:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "state": "ok",
+      "http": 200,
+      "latency_ms": 21017,
+      "total_tokens": 3043
+    },
+    {
+      "kind": "probe",
+      "model": "nvidia:z-ai/glm-5.3-flash",
+      "state": "failed",
+      "http": null,
+      "latency_ms": 50005,
+      "total_tokens": null
+    }
+  ]
+}

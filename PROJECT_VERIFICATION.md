@@ -1,5 +1,7 @@
 # Project recovery and offline verification
 
+[17 December 2026 update with adaptive routing, live measurements and limitations](ADAPTIVE_PROCESSING_REPORT.md)
+
 16 December 2026
 
 This report summarizes offline tests for project setup, recovery and ingestion. No client files, identifiers, database contents, recovered mappings or records are included. Synthetic acceptance runs made zero cloud requests.
@@ -66,7 +68,7 @@ Pop-Location
 
 ## Limits
 
-- Project setup supports XLSX guidelines, text, Markdown and structured extraction JSON. Multi-project scoping relies on identifiable project headings, column blocks and series IDs. Confirm inferred ownership and visually conveyed exceptions. Dictionary identifiers in the workbook do not supply dictionary contents.
+- Project setup combines up to three XLSX, PDF, DOCX, ODT, PPTX, TXT, Markdown, JSON, YAML, XML, CSV, HTML, RTF or common image guidelines. Scanned PDFs and images require the local Windows OCR language pack. Multi-project scoping relies on identifiable project headings, column blocks and series IDs. Confirm inferred ownership and visually conveyed exceptions. Dictionary identifiers in the workbook do not supply dictionary contents.
 - The compiler treats populated worksheet header sets as output fields. Use an output-only workbook when it contains unrelated populated lookup or notes sheets. Formulas, external links, more than 100 populated output columns, and unsafe workbook sizes are rejected. Complex Excel features unsupported by openpyxl need separate verification. Example rows guide formatting through masked shapes and field combinations. They are never inserted as evidence.
 - Automatic duplicate handling detects byte-identical files. Different scans of the same original still need review. The page join requires an approved class or matching key, adjacency and nonconflicting values. Page-level results remain stored separately.
 - Local examples and project configuration work offline. The production extraction worker needs an authorized vision provider. Requests in flight at an abrupt shutdown may have reached a provider before the local response was saved. Request reservations count against the cap even when interrupted. Confirm billing controls externally before processing.

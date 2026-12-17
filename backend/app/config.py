@@ -1,10 +1,20 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, PositiveInt, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class Quota(BaseModel, extra="forbid"):
+    rpm: PositiveInt = 5
+    tpm: PositiveInt = 60000
+    rpd: PositiveInt = 100
+    tpd: PositiveInt = 500000
+    concurrency: PositiveInt = 2
 
 
 class Settings(BaseSettings):
@@ -21,6 +31,7 @@ class Settings(BaseSettings):
     nvidia_parse_url: str = "https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-parse/parse"
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_flash_model: str = "gemini-3.8-flash"
     gemini_enabled: bool = False
     gemini_requests_per_minute: int = 5
     groq_api_key: str | None = None
@@ -39,8 +50,29 @@ class Settings(BaseSettings):
     groq_max_tokens: int = Field(default=8192, ge=256)
     ai_provider_order: str = "nvidia,gemini,groq"
     request_timeout_seconds: float = 90
-    max_concurrency: int = 3
-    requests_per_minute: int = 20
+    ai_routing_mode: Literal["adaptive_parallel", "round_robin"] = "adaptive_parallel"
+    enable_all_verified_models: bool = True
+    max_approved_models: int = Field(default=32, ge=1, le=256)
+    target_quota_utilization: float = Field(default=.9, gt=0, le=1)
+    initial_concurrency: int = Field(default=6, ge=1, le=64)
+    max_concurrency: int = Field(default=16, ge=1, le=64)
+    requests_per_minute: PositiveInt = 20
+    free_tier_only: bool = True
+    adaptive_concurrency: bool = True
+    quota_limits: dict[str, Quota] = {}
+    quota_groups: dict[str, list[str]] = {}
+    model_specializations: dict[str, list[str]] = {}
+    # Optional fractions from an independently scored, representative holdout.
+    model_field_accuracy: dict[str, float] = {}
+    additional_vision_models: dict[Literal["nvidia","gemini","groq"], list[str]] = {}
+
+    @model_validator(mode="after")
+    def check_routing(self):
+        if any(not 0 <= v <= 1 for v in self.model_field_accuracy.values()):
+            raise ValueError("Field accuracy must be a fraction from zero to one.")
+        if any(scope not in self.quota_limits for groups in self.quota_groups.values() for scope in groups):
+            raise ValueError("Every shared quota group requires its own quota limits.")
+        return self
     max_retries: int = 2
     storage_dir: Path = ROOT / "storage"
     database_path: Path = ROOT / "storage" / "app.sqlite3"
@@ -64,11 +96,11 @@ class Settings(BaseSettings):
     max_concurrent_image_decoding: int = Field(default=2, ge=1, le=8)
     guideline_vision_concurrency: int = Field(default=3, ge=1, le=10)
     guideline_interpretation_version: str = "guideline-v2"
-    worker_concurrency: int = 3
+    worker_concurrency: int = Field(default=16, ge=1, le=64)
     image_max_dimension: int = 10000
     image_max_pixels: int = 50000000
     batch_worker_poll_seconds: float = 1.0
-    enable_fallback_model: bool = False
+    enable_fallback_model: bool = True
     enable_nvidia: bool = True
     max_completion_tokens: int = 8192
 

@@ -27,7 +27,7 @@ if (-not (Test-Path $PythonVenv)) {
     if ($SkipInstall) { throw "Python environment missing. Run py -3.12 -m venv .venv and install backend requirements first." }
     py -3.12 -m venv (Join-Path $ProjectRoot ".venv")
 }
-if (-not $SkipInstall -and (-not (Test-Path (Join-Path $ProjectRoot ".venv\Lib\site-packages\fastapi")) -or -not (Test-Path (Join-Path $ProjectRoot "frontend\node_modules\vite\bin\vite.js")))) {
+if (-not $SkipInstall -and (-not (Test-Path (Join-Path $ProjectRoot ".venv\Lib\site-packages\fastapi")) -or -not (Test-Path (Join-Path $ProjectRoot ".venv\Lib\site-packages\psutil")) -or -not (Test-Path (Join-Path $ProjectRoot "frontend\node_modules\vite\bin\vite.js")))) {
     & $PythonVenv -m pip install -r (Join-Path $ProjectRoot "backend\requirements.txt")
     if ($LASTEXITCODE -ne 0) { throw "Python dependency installation failed." }
     if (-not (Test-Path (Join-Path $ProjectRoot "frontend\node_modules\vite\bin\vite.js"))) {
@@ -43,9 +43,10 @@ if (-not (Test-Path (Join-Path $ProjectRoot "frontend\node_modules\vite\bin\vite
 $ApiPort = 8000
 while ((Get-NetTCPConnection -State Listen -LocalPort $ApiPort -ErrorAction SilentlyContinue) -and $ApiPort -lt 8010) { $ApiPort++ }
 if (Get-NetTCPConnection -State Listen -LocalPort $ApiPort -ErrorAction SilentlyContinue) { throw "No free local API port was found between 8000 and 8010." }
-$Port5173 = Get-NetTCPConnection -State Listen -LocalPort 5173 -ErrorAction SilentlyContinue
+# Vite binds IPv4 loopback. An unrelated IPv6 loopback listener can coexist.
+$Port5173 = Get-NetTCPConnection -State Listen -LocalPort 5173 -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -ne "::1" }
 $WebPort = if ($Port5173) { 5174 } else { 5173 }
-$ExistingWeb = Get-NetTCPConnection -State Listen -LocalPort $WebPort -ErrorAction SilentlyContinue
+$ExistingWeb = Get-NetTCPConnection -State Listen -LocalPort $WebPort -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -ne "::1" }
 if ($ExistingWeb) { throw "Ports 5173 and 5174 are already in use. Stop an existing frontend service before starting." }
 $Node = (Get-Command node.exe -ErrorAction Stop).Source
 $NodeMajor = [int](& $Node -p "process.versions.node.split('.')[0]")

@@ -1,5 +1,7 @@
 # Final Report — Historical Document AI Lite
 
+[17 December 2026 update with adaptive routing, live measurements and limitations](ADAPTIVE_PROCESSING_REPORT.md)
+
 **Date:** 15 December 2026
 **Validation scope:** local pipeline, tests, synthetic intake and startup/shutdown. Cloud inference was not available because no NVIDIA API key is configured.
 

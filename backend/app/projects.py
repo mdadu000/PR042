@@ -12,12 +12,14 @@ from pydantic import BaseModel, Field
 
 from .compiler import (VERSION, compile_guide, inspect_reference, inspect_source, norm,
                        suggest_columns, unique)
+from .documents import GUIDELINE_FORMATS
 from .schemas import ExtractionSpec
 
 PROJECT_SQL = """
 CREATE TABLE IF NOT EXISTS project_versions(
  project_id TEXT, version INTEGER, name TEXT NOT NULL, status TEXT NOT NULL, fingerprint TEXT NOT NULL,
  profile_json TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(project_id,version));
+CREATE TABLE IF NOT EXISTS project_version_history(project_id TEXT PRIMARY KEY, last_deleted INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS project_batches(
  batch_id TEXT PRIMARY KEY, project_id TEXT, version INTEGER, budget INTEGER, models TEXT, series TEXT);
 CREATE TABLE IF NOT EXISTS requests(
@@ -44,7 +46,10 @@ class Launch(BaseModel):
     external_authorized: bool
     free_usage_confirmed: bool = False
     paid_usage_approved: bool = False
-    models: list[str] = Field(min_length=1, max_length=3)
+    models: list[str] = Field(min_length=1)
+    mode: Literal["balanced", "maximum", "accuracy"] = "maximum"
+    automatic: bool | None = None
+    fallback: bool | None = None
     budget: int = Field(ge=1, le=10000)
     series: str = Field(default="", max_length=120)
     document_type: str = Field(default="", max_length=120)
@@ -74,9 +79,11 @@ async def preserve(service, file, kind):
     root.mkdir(parents=True, exist_ok=True)
     name = Path(file.filename or "").name
     if not name or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or len(name)>180:
-        raise ValueError("Invalid workbook filename.")
+        raise ValueError("Invalid guideline filename.")
     if kind=="references" and not name.lower().endswith(".xlsx"):
         raise ValueError("The reference must be an XLSX workbook.")
+    if kind=="guidelines" and Path(name).suffix.lower() not in GUIDELINE_FORMATS:
+        raise ValueError("Supported guidelines: XLSX, PDF, DOCX, ODT, PPTX, TXT, Markdown, JSON, YAML, XML, CSV, HTML, RTF, and common images.")
     tmp = root / f".{uuid.uuid4()}.tmp"
     digest, size = hashlib.sha256(), 0
     try:
@@ -102,10 +109,41 @@ def original(service, kind, info):
     return service.settings.storage_dir / kind / "originals" / (info["sha256"]+"-"+info["name"])
 
 
+def _revision(versions):
+    # A draft can be approved in place. Include its status as well as its version.
+    return hashlib.sha256(json.dumps(sorted(versions)).encode()).hexdigest()
+
+
 async def profiles(service):
     async with service._db() as db:
         rows = await db.execute_fetchall("SELECT project_id,version,name,status,created_at FROM project_versions ORDER BY rowid DESC")
-        return [dict(r) for r in rows]
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["project_id"], []).append((row["version"], row["status"]))
+    revisions = {pid: _revision(versions) for pid, versions in groups.items()}
+    return [{**dict(row), "revision": revisions[row["project_id"]]} for row in rows]
+
+
+async def delete_project(service, pid, version=None, expected=None):
+    """Remove saved configurations. Historical batches own their snapshots and files."""
+    async with service._db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        rows = await db.execute_fetchall("SELECT version,status FROM project_versions WHERE project_id=?", (pid,))
+        versions = [(row[0], row[1]) for row in rows]
+        if not versions or (version is not None and version not in dict(versions)):
+            raise KeyError("Unknown project or version.")
+        if expected is not None and expected != _revision(versions):
+            raise ValueError("The project changed. Reload the project list before deleting.")
+        if version is None or len(versions)==1:
+            await db.execute("DELETE FROM project_versions WHERE project_id=?", (pid,))
+            await db.execute("DELETE FROM project_version_history WHERE project_id=?", (pid,))
+        else:
+            await db.execute("DELETE FROM project_versions WHERE project_id=? AND version=?", (pid,version))
+            # Never reuse a deleted version number, even when deleting the newest draft.
+            await db.execute("INSERT INTO project_version_history VALUES(?,?) ON CONFLICT(project_id) "
+                             "DO UPDATE SET last_deleted=MAX(last_deleted,excluded.last_deleted)", (pid,version))
+        await db.commit()
+    return {"project_id":pid, "deleted_versions":len(versions) if version is None else 1}
 
 
 async def profile(service, pid, version):
@@ -122,68 +160,107 @@ async def save(service, p, base):
         found = await db.execute_fetchall("SELECT max(version) FROM project_versions WHERE project_id=?", (p["project_id"],))
         if (found[0][0] or 0) != base:
             raise ValueError("A newer version exists. Reload the project before editing it.")
-        p["version"] = base+1
+        history = await db.execute_fetchall("SELECT last_deleted FROM project_version_history WHERE project_id=?", (p["project_id"],))
+        p["version"] = max(base, history[0][0] if history else 0)+1
         await db.execute("INSERT INTO project_versions(project_id,version,name,status,fingerprint,profile_json) VALUES(?,?,?,?,?,?)",
                          (p["project_id"], p["version"], p["name"], p["status"], p["fingerprint"], json.dumps(p,ensure_ascii=False)))
         await db.commit()
     return p
 
 
-async def prepare(service, name, guide_file=None, ref_file=None, selected="", pid="", base=0, stored=None):
+async def prepare(service, name, guide_file=None, ref_file=None, selected="", pid="", base=0, stored=None,
+                  guideline_files=None):
     """A second selection round reuses both saved blobs and locally parsed data."""
     if not name.strip() or len(name)>120:
         raise ValueError("Enter a project name up to 120 characters.")
     old = await profile(service, pid, base) if pid else {}
     info = stored or old
-    guide = await preserve(service, guide_file, "guidelines") if guide_file else info.get("guideline")
+    incoming = list(guideline_files or ([] if guide_file is None else [guide_file]))
+    if len(incoming)>3:
+        raise ValueError("Upload no more than three guideline documents.")
+    if incoming:
+        guides = [await preserve(service, item, "guidelines") for item in incoming]
+        if len({item["sha256"] for item in guides}) != len(guides):
+            raise ValueError("Choose different guideline documents; duplicate files are not interpreted twice.")
+    else:
+        guides = info.get("guidelines") or ([info["guideline"]] if info.get("guideline") else [])
     ref = await preserve(service, ref_file, "references") if ref_file else info.get("reference")
-    if not guide or not ref:
-        raise ValueError("Choose both the guideline and reference Excel.")
+    if not guides or not ref:
+        raise ValueError("Choose at least one guideline document and a reference Excel workbook.")
+    if sum(original(service,"guidelines",item).stat().st_size for item in guides)>service.settings.max_guideline_mb*1024**2:
+        raise ValueError("The combined guideline documents exceed the configured size limit.")
     folder = service.settings.storage_dir / "projects" / VERSION
-    src = original(service, "guidelines", guide)
     path = original(service, "references", ref)
-    source = await asyncio.to_thread(_cache, folder, "guide-"+guide["sha256"]+src.suffix,
-                                     lambda: inspect_source(src, guide["name"], service.settings))
-    choices = source["projects"]
+    documents = []
+    choices = []
+    total_characters = 0
+    for guide in guides:
+        src = original(service, "guidelines", guide)
+        source = await asyncio.to_thread(_cache, folder, "guide-"+guide["sha256"]+src.suffix,
+                                        lambda src=src, guide=guide: inspect_source(src, guide["name"], service.settings))
+        total_characters += (len(source["text"]) if "text" in source else
+                             sum(len(section) for section in source.get("sections", [])))
+        if total_characters > service.settings.max_guideline_text_chars:
+            raise ValueError("Combined guideline text exceeds the configured character limit. Split or shorten the documents.")
+        if source.get("visuals"):
+            source["visuals"] = [{**visual, "guideline_sha256":guide["sha256"],
+                                  "guideline_name":guide["name"]} for visual in source["visuals"]]
+        documents.append({"name":guide["name"], "sha256":guide["sha256"], "source":source,
+                          "projects":source.get("projects",[])})
+        choices.extend(source.get("projects",[]))
+    choices = unique(choices)
     if selected and not choices:
         raise ValueError("The selected specification was not found in this guideline.")
     if len(choices)==1:
         selected = choices[0]
     if choices and selected and selected not in choices:
         raise ValueError("Select a specification from this guideline.")
-    fingerprint = hashlib.sha256(json.dumps([VERSION, guide["sha256"],ref["sha256"],selected]).encode()).hexdigest()
+    fingerprint = hashlib.sha256(json.dumps([VERSION,[(item["sha256"],Path(item["name"]).suffix.lower()) for item in guides],
+                                                ref["sha256"],selected]).encode()).hexdigest()
     if not pid:
         async with service._db() as db:
             found = await db.execute_fetchall("SELECT profile_json FROM project_versions WHERE name=? AND fingerprint=? ORDER BY rowid DESC LIMIT 1",
                                              (name.strip(),fingerprint))
             if found:
                 return json.loads(found[0][0])
-    p = {"project_id":pid or str(uuid.uuid4()), "name":name.strip(), "guideline":guide, "reference":ref,
+    guide = guides[0]
+    p = {"project_id":pid or str(uuid.uuid4()), "name":name.strip(), "guideline":guide, "guidelines":guides, "reference":ref,
          "selected":selected, "choices":choices, "fingerprint":fingerprint, "compiler":VERSION}
     if choices and not selected:
         return await save(service, {**p, "status":"select", "interpretation":"inspected"}, base)
     template = await asyncio.to_thread(_cache, folder, "reference-"+ref["sha256"],
                                        lambda: inspect_reference(service._read_template(path.read_bytes(),ref["name"])))
     async with service._db() as db:
-        # Reconstruct the prior request identities, never borrow a different project's results.
+        # Reconstruct per-document identities; never borrow a different project's results.
         models = {f"{r[0]}:{r[1]}" for r in await db.execute_fetchall("SELECT DISTINCT provider,model FROM usage")}
         cfg = service.settings
         models.update([cfg.nvidia_primary_model, "nvidia:"+cfg.nvidia_primary_model, "gemini:"+cfg.gemini_model,
                        "groq:"+cfg.groq_text_model, "groq:"+cfg.groq_vision_model])
-        ids = {}
-        for model in models:
-            for text in models:
-                identity = ["sections-v3",cfg.guideline_interpretation_version,guide["sha256"],src.suffix.lower(),
-                            selected or None,text,model,cfg.max_completion_tokens,
-                            cfg.gemini_max_tokens if model.startswith("gemini:") else None,
-                            cfg.groq_max_tokens if model.startswith("groq:") else None]
-                ids[hashlib.sha256(json.dumps(identity).encode()).hexdigest()] = model
-        keys = await db.execute_fetchall("SELECT checksum,count(*) FROM guideline_sections GROUP BY checksum ORDER BY count(*) DESC")
-        matched = [row[0] for row in keys if row[0] in ids]
-        saved = []
-        for key in reversed(matched):
-            saved.extend(await db.execute_fetchall("SELECT section_key,result_json FROM guideline_sections WHERE checksum=? AND kind='text'", (key,)))
-    guide_data = await asyncio.to_thread(compile_guide, source, selected, saved)
+        keys = await db.execute_fetchall("SELECT checksum FROM guideline_sections GROUP BY checksum ORDER BY count(*) DESC")
+        known = {row[0] for row in keys}
+        for document in documents:
+            if not document["source"].get("rows"):
+                document["saved"] = []
+                continue
+            src_suffix = Path(document["name"]).suffix.lower()
+            ids = set()
+            for model in models:
+                for text in models:
+                    identity = ["sections-v3",cfg.guideline_interpretation_version,document["sha256"],src_suffix,
+                                selected or None,text,model,cfg.max_completion_tokens,
+                                cfg.gemini_max_tokens if model.startswith("gemini:") else None,
+                                cfg.groq_max_tokens if model.startswith("groq:") else None]
+                    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                    if key in known:
+                        ids.add(key)
+            saved = []
+            for key in ids:
+                saved.extend(await db.execute_fetchall(
+                    "SELECT section_key,result_json FROM guideline_sections WHERE checksum=? AND kind='text'", (key,)))
+            document["saved"] = saved
+            document["legacy_ids"] = sorted(ids)
+    legacy_ids = unique(key for document in documents for key in document.get("legacy_ids",[]))
+    guide_data = await asyncio.to_thread(compile_guide, {"documents":documents}, selected, [])
     maps = suggest_columns(guide_data, template)
     for col in template["columns"]:
         label = maps[col["key"]]
@@ -191,7 +268,8 @@ async def prepare(service, name, guide_file=None, ref_file=None, selected="", pi
         if col["markers"] or (field.get("type") in ("integer","number") and col["zero_padded"]):
             guide_data["warnings"].append(f"Verify reference formatting or missing markers for {col['header']}: {col['markers']}. Guideline rules take precedence.")
     return await save(service, {**p,"template":template,"guide":guide_data,"mappings":maps,
-                       "checkpoint_count":len(set(row[0] for row in saved)), "legacy_ids":matched,
+                       "checkpoint_count":sum(len({row[0] for row in document.get("saved",[])}) for document in documents),
+                       "legacy_ids":legacy_ids,
                        "interpretation":"compiled", "status":"review"}, base)
 
 
@@ -262,7 +340,13 @@ async def launch(service, pid, payload):
         raise ValueError("Approve the project and authorize cloud processing first.")
     if not (payload.free_usage_confirmed or payload.paid_usage_approved):
         raise ValueError("Confirm free usage or explicitly approve paid requests.")
-    if len(set(payload.models)) != len(payload.models) or any(m not in service.provider.verified_models() for m in payload.models):
+    cfg = service.settings
+    if cfg.free_tier_only and (payload.paid_usage_approved or not payload.free_usage_confirmed):
+        raise ValueError("Free-tier only. Confirm available free usage on all selected accounts.")
+    if len(payload.models) > cfg.max_approved_models:
+        raise ValueError(f"Choose at most {cfg.max_approved_models} approved models.")
+    verified = set(service.provider.verified_models())
+    if len(set(payload.models)) != len(payload.models) or any(m not in verified for m in payload.models):
         raise ValueError("Choose distinct enabled models that passed a vision test.")
     if p["guide"]["conditional_fields"] and not payload.series.strip():
         raise ValueError("Enter the batch series to evaluate conditional fields.")
@@ -274,11 +358,20 @@ async def launch(service, pid, payload):
         raise ValueError("The reference checksum has changed. Restore the original or create a new version.")
     batch = str(uuid.uuid4())
     directory = service.settings.storage_dir / "batches" / batch
-    directory.mkdir(parents=True)
     spec["type_hint"] = payload.document_type
     spec["series"] = payload.series.strip()
     spec["paid_usage_approved"] = payload.paid_usage_approved
+    spec["routing"] = {
+        "mode": payload.mode,
+        "automatic": cfg.ai_routing_mode == "adaptive_parallel" if payload.automatic is None else payload.automatic,
+        "fallback": cfg.enable_fallback_model if payload.fallback is None else payload.fallback,
+    }
     async with service._db() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        if not await db.execute_fetchall("SELECT 1 FROM project_versions WHERE project_id=? AND version=? AND status='approved'",
+                                        (pid,payload.version)):
+            raise ValueError("This project version was deleted. Select another project.")
+        directory.mkdir(parents=True)
         await db.execute("INSERT INTO batches(id,spec_id,template_path,template_json,status,external_authorized) VALUES(?,?,?,?,'queued',1)",
                          (batch,pid,str(path),json.dumps(p["template"]["sheets"])))
         await db.execute("INSERT INTO batch_specs VALUES(?,?)",(batch,json.dumps(spec,ensure_ascii=False)))
@@ -291,9 +384,18 @@ def inference_spec(spec, filename):
     """Send only the active schema, scoped rules and anonymized format examples."""
     active = []
     series = spec.get("series") or filename
+    hint = spec.get("type_hint")
+    classes = spec["classes"]
+    scoped = set(classes.get(hint, {}).get("fields", []))
+    other = set()
+    if scoped:
+        scoped.update(classes.get(spec["continuation_type"], {}).get("fields", []))
+        other = {name for data in classes.values() for name in data.get("fields", [])} - scoped
     for field in spec["fields"]:
         label = field["binding"]
         if label in ("@filename","@page","@blank"):
+            continue
+        if label in other and not field.get("required") and field["name"] != spec.get("adjacent_record_key"):
             continue
         if label in spec["conditional_fields"] and not any(series.startswith(s) for s in spec["prefixes"]):
             continue
@@ -366,7 +468,10 @@ def visual_bytes(service, p, index):
     if not 0 <= index < len(images):
         raise ValueError("Unknown visual example.")
     placement = images[index]
-    path = original(service,"guidelines",p["guideline"])
+    guides = p.get("guidelines") or [p["guideline"]]
+    guide = next((item for item in guides if item["sha256"]==placement.get("guideline_sha256")),
+                 p["guideline"])
+    path = original(service,"guidelines",guide)
     member = placement["media"]
     with zipfile.ZipFile(path) as package:
         if package.getinfo(member).file_size > service.settings.max_guideline_image_mb*1024**2:
@@ -380,8 +485,11 @@ def visual_bytes(service, p, index):
 
 def visual_context(service,p,index):
     placement = p["guide"]["placements"][index]
-    path = original(service,"guidelines",p["guideline"])
-    source = service.settings.storage_dir/"projects"/p["compiler"]/("guide-"+p["guideline"]["sha256"]+path.suffix+".json")
+    guides = p.get("guidelines") or [p["guideline"]]
+    guide = next((item for item in guides if item["sha256"]==placement.get("guideline_sha256")),
+                 p["guideline"])
+    path = original(service,"guidelines",guide)
+    source = service.settings.storage_dir/"projects"/p["compiler"]/("guide-"+guide["sha256"]+path.suffix+".json")
     parsed = json.loads(source.read_text(encoding="utf8"))
     contexts = [v for v in parsed["visuals"] if v["sha256"]==placement["sha256"] and
                 v["sheet"] in {item["sheet"] for item in p["guide"]["placements"]}]

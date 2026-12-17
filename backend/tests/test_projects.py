@@ -13,6 +13,7 @@ from starlette.datastructures import UploadFile
 from app import projects
 from app.batches import BatchService
 from app.config import Settings
+from app.documents import read_document
 from app.provider import ProviderError, retry_delay
 
 
@@ -245,3 +246,108 @@ async def test_text_projects_are_separated(tmp_path):
         assert "First" not in str(p)
     finally:
         await s.close()
+
+
+async def test_multiple_guideline_documents_merge_text_json_and_workbook_rules(tmp_path):
+    s=service_at(tmp_path,Fake())
+    await s.initialize()
+    try:
+        ref=Workbook()
+        ref.active.append(["ImageName","ID","Name"])
+        text=b"# Project DEMO_100\n| Field | Description |\n| ID | Keep leading zeros. |"
+        structured=json.dumps({"schema":{"type":"object","properties":{
+            "Name":{"type":"string","description":"Transcribe the full name."}},"required":["Name"]},
+            "rules":["Preserve accents."]}).encode()
+        spreadsheet=Workbook()
+        spreadsheet.active.append(["Field","Instruction"])
+        spreadsheet.active.append(["ID","Keep leading zeros."])
+        p=await projects.prepare(s,"Combined",ref_file=file("reference.xlsx",workbook(ref)),
+                                 selected="DEMO_100",
+                                 guideline_files=[file("rules.md",text),file("schema.json",structured),
+                                                  file("details.xlsx",workbook(spreadsheet))])
+        assert [item["name"] for item in p["guidelines"]]==["rules.md","schema.json","details.xlsx"]
+        assert p["guide"]["definitions"]["ID"]["description"]=="Keep leading zeros."
+        assert p["guide"]["definitions"]["Name"]["description"]=="Transcribe the full name."
+        assert p["guide"]["definitions"]["Name"]["required"] is True
+        assert "Preserve accents." in p["guide"]["rules"]
+        assert p["mappings"]["ID"]=="ID" and p["mappings"]["Name"]=="Name"
+        reopened=await projects.prepare(s,"Combined",pid=p["project_id"],base=p["version"],selected="DEMO_100")
+        assert reopened["fingerprint"]==p["fingerprint"]
+        assert len(reopened["guidelines"])==3
+    finally:
+        await s.close()
+
+
+async def test_project_accepts_three_guidelines_and_rejects_a_fourth(tmp_path):
+    s=service_at(tmp_path,Fake())
+    await s.initialize()
+    try:
+        ref=Workbook()
+        ref.active.append(["Name"])
+        guides=[file(f"part-{index}.txt",f"Instruction {index}.".encode()) for index in range(3)]
+        p=await projects.prepare(s,"Three sources",ref_file=file("reference.xlsx",workbook(ref)),
+                                 guideline_files=guides)
+        assert len(p["guidelines"])==3
+        assert all(f"Instruction {index}." in p["guide"]["rules"] for index in range(3))
+        with pytest.raises(ValueError,match="no more than three"):
+            await projects.prepare(s,"Four sources",ref_file=file("reference.xlsx",workbook(ref)),
+                                   guideline_files=guides+[file("part-4.txt",b"Fourth instruction.")])
+    finally:
+        await s.close()
+
+
+async def test_project_upload_endpoint_forwards_multiple_guidelines(tmp_path,monkeypatch):
+    from app import main
+    s=service_at(tmp_path,Fake())
+    await s.initialize()
+    monkeypatch.setattr(main,"batch_service",s)
+    try:
+        ref=Workbook()
+        ref.active.append(["Name"])
+        result=await main.prepare_project(name="Endpoint",guidelines=[
+            file("first.md",b"Preserve accents."),file("second.txt",b"Keep all dates.")
+        ],guideline=None,reference=file("reference.xlsx",workbook(ref)),selected="",project_id="",version=0)
+        assert [item["name"] for item in result["guidelines"]]==["first.md","second.txt"]
+        assert "Preserve accents." in result["guide"]["rules"]
+        assert "Keep all dates." in result["guide"]["rules"]
+    finally:
+        await s.close()
+
+
+def test_common_document_readers_preserve_paragraphs_and_tables(tmp_path):
+    from docx import Document
+    settings=Settings(_env_file=None,storage_dir=tmp_path,database_path=tmp_path/"test.db",min_free_disk_gb=1)
+    doc=Document()
+    doc.add_heading("Registration instructions",level=1)
+    doc.add_paragraph("Preserve historical spellings.")
+    table=doc.add_table(rows=2,cols=2)
+    table.cell(0,0).text="Field"
+    table.cell(0,1).text="Rule"
+    table.cell(1,0).text="Date"
+    table.cell(1,1).text="Keep the written date."
+    docx=tmp_path/"guidelines.docx"
+    doc.save(docx)
+    parsed=read_document(docx,docx.name,settings,tmp_path/"media")
+    assert "Registration instructions" in parsed["text"]
+    assert "Field | Rule" in parsed["text"]
+    assert "Date | Keep the written date." in parsed["text"]
+
+    import fitz
+    pdf=fitz.open()
+    page=pdf.new_page()
+    page.insert_text((72,72),"Keep every field exactly as written.")
+    pdf_path=tmp_path/"guidelines.pdf"
+    pdf.save(pdf_path)
+    pdf.close()
+    assert "Keep every field exactly as written." in read_document(
+        pdf_path,pdf_path.name,settings,tmp_path/"media")["text"]
+    csv_path=tmp_path/"rules.csv"
+    csv_path.write_text("Field,Instruction\nDate,Keep its original format\n",encoding="utf-8")
+    assert "| Date | Keep its original format |" in read_document(
+        csv_path,csv_path.name,settings,tmp_path/"media")["text"]
+    xml_path=tmp_path/"rules.xml"
+    xml_path.write_text("<rules><field name='Date'>Keep its original format</field></rules>",encoding="utf-8")
+    assert "field: Keep its original format" in read_document(
+        xml_path,xml_path.name,settings,tmp_path/"media")["text"]
+    with pytest.raises(ValueError,match="Supported guidelines"):
+        read_document(tmp_path/"legacy.doc", "legacy.doc", settings,tmp_path/"media")

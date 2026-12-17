@@ -60,6 +60,24 @@ async def saved_guidelines(db):
     return result
 
 
+async def delete_guideline(db, spec_id: str, expected: str | None):
+    await db.execute("BEGIN IMMEDIATE")
+    rows = await db.execute_fetchall("SELECT checksum,spec_json FROM guideline_cache WHERE id=?", (spec_id,))
+    if not rows:
+        raise KeyError("Saved guideline not found.")
+    checksum, raw = rows[0]
+    if expected is not None:
+        check_revision(read_spec(raw), expected)
+    # Older batches may still rely on the library entry. Keep their exact rules.
+    await db.execute("INSERT OR IGNORE INTO batch_specs(batch_id,spec_json) "
+                     "SELECT id,? FROM batches WHERE spec_id=?", (raw,spec_id))
+    # A later upload of a corrected guideline must not revive rejected interpretations.
+    await db.execute("DELETE FROM guideline_sections WHERE checksum=?", (checksum,))
+    await db.execute("DELETE FROM guideline_splits WHERE checksum=?", (checksum,))
+    await db.execute("DELETE FROM guideline_cache WHERE id=?", (spec_id,))
+    await db.commit()
+
+
 def detail(spec_id: str, spec: dict) -> dict:
     return {"spec_id": spec_id, "revision": revision(spec), "review_required": review_required(spec),
             "spec": {k: v for k, v in spec.items() if k != "json_schema"},

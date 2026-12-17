@@ -1,12 +1,13 @@
 import {useEffect, useRef, useState} from 'react'
 import {BookOpenText, Check, FileSpreadsheet, LoaderCircle, Plus} from 'lucide-react'
+import {DeleteSavedItem} from './DeleteSavedItem'
 
-type Entry={project_id:string;version:number;name:string;status:'select'|'review'|'approved'}
+type Entry={project_id:string;version:number;name:string;status:'select'|'review'|'approved';revision?:string}
 type Column={key:string;address:string;header:string;format:string;types:string[];markers:string[];zero_padded:boolean}
 export type Profile=Entry & {
-  selected:string;choices:string[];guideline:{name:string};reference:{name:string}
+  selected:string;choices:string[];guideline:{name:string};guidelines?:{name:string}[];reference:{name:string}
   template:{columns:Column[];sheets:{name:string;example_count:number}[]}
-  guide:{placements:{row:number;sheet:string}[];warnings:string[];definitions:Record<string,{description?:string}>;conditional_fields:string[]
+  guide:{placements:{row:number;sheet:string;guideline_name?:string}[];warnings:string[];definitions:Record<string,{description?:string}>;conditional_fields:string[]
     classification:Record<string,{description:string}>;checkpoints:{applied:boolean}[];prefixes:string[];rules:string[]}
   mappings:Record<string,string>;adjacent_record_key?:string;continuation_type?:string;duplicate_policy?:string;instructions?:string
 }
@@ -25,6 +26,7 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
   const [replace,setReplace]=useState(false)
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
+  const [notice,setNotice]=useState('')
   const [review,setReview]=useState(false)
   const [all,setAll]=useState(false)
   const [visual,setVisual]=useState('')
@@ -38,6 +40,7 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
   const [notes,setNotes]=useState('')
   const form=useRef<HTMLFormElement>(null)
   function show(p:Profile|null){
+    setNotice('')
     setVisual('');setPermit(false);setAnalysis('')
     setProfile(p);setChoice(p?.selected||'');setReplace(false);setReview(false);setEditing(false)
     setBindings(p?.mappings||{});setAll(false);setNotes(p?.instructions||'')
@@ -70,8 +73,14 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
     return ()=>{active=false}
   },[])
   function prepare(){
-    const data=new FormData(form.current!)
-    for (const field of ['guideline','reference']){
+    const formElement=form.current!
+    const data=new FormData(formElement)
+    const guideInput=formElement.querySelector<HTMLInputElement>('input[name="guidelines"]')
+    const selectedGuides=Array.from(guideInput?.files||[])
+    if(selectedGuides.length>3){setError('Choose no more than three guideline documents.');return}
+    data.delete('guidelines')
+    selectedGuides.forEach(file=>data.append('guidelines',file))
+    for (const field of ['guidelines','guideline','reference']){
       if(!(data.get(field) as File)?.name)data.delete(field)
     }
     if(profile){
@@ -85,9 +94,24 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
   const remaining=columns.filter(c=>!bindings[c.key])
   const types=Object.keys(p?.guide?.classification||{})
   const unresolved=columns.filter(c=>!p?.mappings[c.key])
-  const latest=!p||list.find(item=>item.project_id===p.project_id)?.version===p.version
+  const versions=list.filter(item=>item.project_id===p?.project_id)
+  const latest=!p||versions[0]?.version===p.version
+  async function remove(all:boolean){
+    if(!p)return
+    const whole=all||versions.length===1
+    const revision=versions[0]?.revision
+    setBusy(true);setNotice('');setError('')
+    try{
+      await api('/'+(whole?p.project_id:idOf(p)),{method:'DELETE',headers:revision?{'If-Match':revision}:{}})
+      show(null)
+      setList(items=>items.filter(item=>whole?item.project_id!==p.project_id:idOf(item)!==idOf(p)))
+      setNotice(whole?'Project deleted.':'Version '+p.version+' deleted. Other versions are still available.')
+      setList(await api<Entry[]>())
+    }catch(e){setError((e as Error).message)}
+    finally{setBusy(false)}
+  }
   return <section className="panel workflow-panel projects">
-    <div className="panel-heading"><div className="step-badge">01</div><div><h2>Project</h2><p>Saved guidelines and reference workbook</p></div></div>
+    <div className="panel-heading"><div className="step-badge">01</div><div><h2>Project</h2><p>Combine up to three guideline documents with a reference workbook</p></div></div>
     <fieldset disabled={busy||locked}>
       <div className="project-chooser"><select aria-label="Saved project" value={p?idOf(p):''} onChange={event=>{
         const id=event.target.value;void run(()=>id?api('/'+id):Promise.resolve(null))
@@ -96,10 +120,15 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
         {list.map(item=><option key={idOf(item)} value={idOf(item)}>{item.name} · v{item.version} · {item.status==='select'?'Select specification':item.status==='review'?'Review mappings':'Approved'}</option>)}
       </select>
       {p&&<button className="button button-outline" onClick={()=>show(null)}><Plus size={15}/> New project</button>}</div>
+      {notice&&<p role="status">{notice}</p>}
       {p&&<div className="project-files">
-        <a href={'/api/projects/'+idOf(p)+'/original/guideline'}><BookOpenText size={15}/>{p.guideline.name}</a>
+        {(p.guidelines?.length?p.guidelines:[p.guideline]).map((guide,index)=><a key={guide.name+index}
+          href={p.guidelines?.length?'/api/projects/'+idOf(p)+'/original/guidelines/'+index:'/api/projects/'+idOf(p)+'/original/guideline'}>
+          <BookOpenText size={15}/>{guide.name}</a>)}
         <a href={'/api/projects/'+idOf(p)+'/original/reference'}><FileSpreadsheet size={15}/>{p.reference.name}</a>
         {columns.length>0&&<span>{columns.length} columns · {p.template.sheets.reduce((n,s)=>n+s.example_count,0)} example rows · {p.guide.checkpoints.filter(c=>c.applied).length} saved sections used</span>}
+        {!replace&&!editing&&versions.length>0&&<DeleteSavedItem key={idOf(p)} kind="project" name={p.name}
+          version={p.version} count={versions.length} onDelete={all=>void remove(all)}/>}
       </div>}
       {(!p||replace||p.status==='select')&&<form ref={form} key={p?idOf(p):'new'} onSubmit={e=>{e.preventDefault();prepare()}}>
         <label>Project name<input name="name" defaultValue={p?.name} required maxLength={120}/></label>
@@ -107,7 +136,9 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
           <option value="">Select one project</option>{p.choices.map(x=><option key={x}>{x}</option>)}
         </select></label>:<>
           {replace&&<p>Leave either file empty to reuse the saved original. Earlier versions remain available.</p>}
-          <label>Guidelines<input name="guideline" type="file" required={!replace} accept=".xlsx,.txt,.md,.json"/></label>
+          <label>Guidelines · up to 3 documents<input name="guidelines" type="file" multiple required={!replace}
+            accept=".xlsx,.pdf,.docx,.odt,.pptx,.txt,.md,.json,.yaml,.yml,.xml,.csv,.html,.htm,.rtf,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff,.webp"
+            onChange={event=>setError(event.target.files&&event.target.files.length>3?'Choose no more than three guideline documents.':'')}/></label>
           <label>Reference Excel · examples or blank template<input name="reference" type="file" required={!replace} accept=".xlsx"/></label>
         </>}
         <div className="inline-actions"><button type="submit" className="button button-primary">Compile locally</button>
@@ -129,7 +160,7 @@ export function Projects({onChange,locked,model}:{onChange:(p:Profile|null)=>voi
         {!!p.guide.placements?.length&&<details><summary>View embedded examples ({p.guide.placements.length})</summary>
           <select aria-label="Embedded example" value={visual} onChange={e=>{setVisual(e.target.value);setPermit(false);setAnalysis('')}}>
             <option value="">Select an example to display locally</option>
-            {p.guide.placements.map((v,i)=><option key={i} value={String(i)}>{i+1}. {v.sheet} ? row {v.row||'unknown'}</option>)}
+            {p.guide.placements.map((v,i)=><option key={i} value={String(i)}>{i+1}. {v.guideline_name?v.guideline_name+' · ':''}{v.sheet} · row {v.row||'unknown'}</option>)}
           </select>
           {visual&&<>
             <a target="_blank" rel="noreferrer" href={'/api/projects/'+idOf(p)+'/visuals/'+visual}><img loading="lazy" style={{maxHeight:420,objectFit:'contain'}} src={'/api/projects/'+idOf(p)+'/visuals/'+visual} alt="Embedded guideline example"/></a>

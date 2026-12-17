@@ -68,7 +68,8 @@ def run():
     wb.save(buf)
     with tempfile.TemporaryDirectory(dir=ROOT/"storage/tmp_uploads") as tmp:
         root=Path(tmp)
-        cfg=Settings(_env_file=None,storage_dir=root,database_path=root/"test.db",min_free_disk_gb=1)
+        cfg=Settings(_env_file=None,storage_dir=root,database_path=root/"test.db",min_free_disk_gb=1,
+                     quota_limits={"local":{"tpm":1000000,"tpd":10000000,"rpm":1000,"rpd":10000,"concurrency":16}})
         main.settings=cfg
         main.provider=provider
         main.batch_service=BatchService(cfg,provider)

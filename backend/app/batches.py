@@ -1,5 +1,8 @@
 """Persistent, disk-backed batch pipeline with restart recovery."""
 import asyncio
+import time
+import math
+from collections import OrderedDict
 import csv
 import hashlib
 import io
@@ -15,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
-from PIL import Image, ImageSequence, UnidentifiedImageError
+from PIL import ImageOps, Image, ImageSequence, UnidentifiedImageError
 from pydantic import ValidationError
 
 from .config import Settings
@@ -24,7 +27,7 @@ from .schemas import ExtractionSpec
 from .saved_guidelines import snapshot
 from .compiler import chunks as section_chunks, split_text
 from .projects import PROJECT_SQL, inference_spec, sha, validate_evidence
-from .routing import routed, BudgetReached
+from .routing import routed, BudgetReached, Router, Standby, migrate
 from .guidelines import inspect_xlsx_guideline
 
 def natural_key(name):
@@ -34,7 +37,9 @@ def natural_key(name):
 SCHEMA_SQL = PROJECT_SQL + """
 CREATE TABLE IF NOT EXISTS guideline_cache (id TEXT PRIMARY KEY, checksum TEXT UNIQUE, spec_json TEXT NOT NULL, source_name TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS guideline_sections (checksum TEXT NOT NULL, section_key TEXT NOT NULL, kind TEXT NOT NULL, source_ref TEXT, result_json TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(checksum,section_key));
+CREATE TABLE IF NOT EXISTS guideline_splits (checksum TEXT, part TEXT, PRIMARY KEY(checksum,part));
 CREATE TABLE IF NOT EXISTS batch_specs (batch_id TEXT PRIMARY KEY, spec_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS routing_wait(batch_id TEXT PRIMARY KEY, until REAL, reason TEXT);
 CREATE TABLE IF NOT EXISTS runtime_flags (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS app_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, spec_id TEXT NOT NULL, template_path TEXT, template_json TEXT, status TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, uploaded_bytes INTEGER NOT NULL DEFAULT 0, external_authorized INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -153,6 +158,10 @@ class BatchService:
         self.closing = False
         self._lock = asyncio.Lock()
         self.provider_ready = asyncio.Event()
+        self.router = Router(self)
+        self.compiled = OrderedDict()
+        self.checkpoints = asyncio.Event()
+        self.recovery = None
         self.upload_semaphore=asyncio.Semaphore(settings.concurrent_uploads)
         self.decode_semaphore=asyncio.Semaphore(settings.max_concurrent_image_decoding)
 
@@ -174,6 +183,7 @@ class BatchService:
             if "latency_ms" not in usage_cols:
                 await db.execute("ALTER TABLE usage ADD COLUMN latency_ms INTEGER")
             await db.executescript(SCHEMA_SQL)
+            await migrate(db)
             await db.execute("UPDATE requests SET state='interrupted' WHERE state='started'")
             await db.execute("INSERT OR IGNORE INTO batch_specs SELECT b.id,g.spec_json FROM batches b JOIN guideline_cache g ON g.id=b.spec_id")
             await db.execute("DROP INDEX IF EXISTS documents_checksum_global")
@@ -219,6 +229,11 @@ class BatchService:
                 elif name=="max_concurrency": self.settings.max_concurrency=value
                 elif name=="requests_per_minute": self.settings.requests_per_minute=value
                 elif name=="enable_fallback_model": self.settings.enable_fallback_model=value
+            await self.router.restore(db)
+            if hasattr(self.provider,"router"):
+                self.provider.router = self.router
+            if await db.execute_fetchall("SELECT 1 FROM routing_wait LIMIT 1"):
+                self.checkpoints.set()
             if hasattr(self.provider,"update_concurrency"):
                 self.provider.update_concurrency(self.settings.max_concurrency)
             elif hasattr(self.provider,"_semaphore"):
@@ -226,7 +241,7 @@ class BatchService:
 
             await db.commit()
             await db.execute("UPDATE documents SET status='cancelled' WHERE status IN ('processing','queued') AND batch_id IN (SELECT id FROM batches WHERE status='cancelled')")
-            async with db.execute("SELECT d.id FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.status IN ('queued','processing') AND b.status NOT IN ('cancelled','paused') ORDER BY d.batch_id,d.position") as cur:
+            async with db.execute("SELECT d.id FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.status IN ('queued','processing') AND b.status NOT IN ('cancelled','paused','waiting') ORDER BY d.batch_id,d.position") as cur:
                 queued = [row[0] for row in await cur.fetchall()]
             await db.execute("UPDATE documents SET status='queued' WHERE status='processing' AND batch_id IN (SELECT id FROM batches WHERE status!='cancelled')")
             await db.commit()
@@ -236,11 +251,15 @@ class BatchService:
         else:
             self.provider_ready.set()
         self.workers = [asyncio.create_task(self._worker()) for _ in range(max(1, self.settings.worker_concurrency))]
+        self.recovery = asyncio.create_task(self._recover())
         for item in queued:
             self.queue.put_nowait(item)
 
     async def close(self):
         self.closing = True
+        if self.recovery:
+            self.recovery.cancel()
+            await asyncio.gather(self.recovery, return_exceptions=True)
         for task in self.workers:
             task.cancel()
         if self.workers:
@@ -863,7 +882,7 @@ class BatchService:
                             raise ValueError(f"Batch exceeds the {self.settings.max_batch_files} page/image limit.")
                         entries=[entry[:6]+(max_position+n+1,) for n,entry in enumerate(entries)]
                         await db.executemany("INSERT INTO documents(id,batch_id,source_name,storage_path,checksum,page,position,status) VALUES(?,?,?,?,?,?,?,'queued')", entries)
-                        await db.execute("UPDATE batches SET total=total+?,uploaded_bytes=uploaded_bytes+?,status=CASE WHEN status='paused' THEN status ELSE 'processing' END,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='cancelled'", (len(entries), size, batch_id))
+                        await db.execute("UPDATE batches SET total=total+?,uploaded_bytes=uploaded_bytes+?,status=CASE WHEN status IN ('paused','waiting') THEN status ELSE 'processing' END,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status!='cancelled'", (len(entries), size, batch_id))
                         await db.commit()
                 except sqlite3.IntegrityError:
                     await self._save_duplicate(batch_id,checksum,safe_name)
@@ -871,8 +890,9 @@ class BatchService:
                     for extra in folder.glob(f"{dest.stem}-page-*"):
                         extra.unlink(missing_ok=True)
                     return {"source":safe_name,"status":"duplicate_skipped","checksum":checksum}
-                for entry in entries:
-                    self.queue.put_nowait(entry[0])
+                if latest[0] not in ("waiting","paused"):
+                    for entry in entries:
+                        self.queue.put_nowait(entry[0])
             return {"source": safe_name, "status": "queued", "documents": len(entries), "checksum": checksum}
         except Exception:
             dest.unlink(missing_ok=True)
@@ -936,12 +956,10 @@ class BatchService:
 
     async def _worker(self):
         while True:
-            await self.provider_ready.wait()
             document_id = await self.queue.get()
             try:
                 if document_id is None:
                     return
-                await self.provider_ready.wait()
                 await self.process_document(document_id)
             finally:
                 self.queue.task_done()
@@ -960,21 +978,34 @@ class BatchService:
 
     async def process_document(self, document_id: str):
         async with self._db() as db:
-            async with db.execute("SELECT d.*,b.spec_id,b.status AS batch_status,b.external_authorized,pb.models,COALESCE(bs.spec_json,g.spec_json) spec_json FROM documents d JOIN batches b ON b.id=d.batch_id LEFT JOIN project_batches pb ON pb.batch_id=b.id LEFT JOIN guideline_cache g ON g.id=b.spec_id LEFT JOIN batch_specs bs ON bs.batch_id=b.id WHERE d.id=?", (document_id,)) as cur:
+            async with db.execute("SELECT d.*,b.spec_id,b.status AS batch_status,b.external_authorized,pb.models FROM documents d JOIN batches b ON b.id=d.batch_id LEFT JOIN project_batches pb ON pb.batch_id=b.id WHERE d.id=?", (document_id,)) as cur:
                 doc = await cur.fetchone()
-                if not doc or doc["batch_status"] in ("cancelled","paused"):
+                if not doc or doc["batch_status"] in ("cancelled","paused","waiting"):
+                    return
+                if not doc["models"] and not self.provider_ready.is_set() and asyncio.current_task() in self.workers:
                     return
                 if not doc["external_authorized"]:
                     await db.execute("UPDATE documents SET status='failed',error='External processing consent was not recorded.' WHERE id=?", (document_id,))
                     await db.commit()
                     return
-            cur = await db.execute("UPDATE documents SET status='processing',attempts=attempts+1,error=NULL,started_at=COALESCE(started_at,CURRENT_TIMESTAMP),completed_at=NULL WHERE id=? AND status='queued' AND batch_id IN (SELECT id FROM batches WHERE status NOT IN ('cancelled','paused'))", (document_id,))
+            cur = await db.execute("UPDATE documents SET status='processing',attempts=attempts+1,error=NULL,started_at=COALESCE(started_at,CURRENT_TIMESTAMP),completed_at=NULL WHERE id=? AND status='queued' AND batch_id IN (SELECT id FROM batches WHERE status NOT IN ('cancelled','paused','waiting'))", (document_id,))
             if cur.rowcount != 1:
                 return
             await db.commit()
         selected_model="Provider"
         try:
-            spec = json.loads(doc["spec_json"])
+            batch_id = doc["batch_id"]
+            cached = self.compiled.get(batch_id)
+            if not cached:
+                async with self._db() as db:
+                    raw = (await db.execute_fetchall("SELECT spec_json FROM batch_specs WHERE batch_id=? "
+                        "UNION ALL SELECT spec_json FROM guideline_cache WHERE id=? LIMIT 1",
+                        (batch_id,doc["spec_id"])))[0][0]
+                cached = self.compiled.setdefault(batch_id, (json.loads(raw), {}))
+                if len(self.compiled)>16:
+                    self.compiled.popitem(last=False)
+            spec, variants = cached
+            self.compiled.move_to_end(batch_id)
             source_base=Path(doc["source_name"]).name.casefold()
             for exclusion in spec.get("exclusion_lists",[]):
                 for raw_prefix in exclusion.get("values",[]):
@@ -992,16 +1023,27 @@ class BatchService:
                         return
             project = bool(doc["models"])
             if project:
+                if self.settings.free_tier_only and spec.get("paid_usage_approved"):
+                    raise BudgetReached("Free-tier mode blocks paid batches. Start a free-authorized batch.")
                 if doc["page"] is None and await asyncio.to_thread(sha,Path(doc["storage_path"])) != doc["checksum"]:
                     raise ValueError("Stored image checksum mismatch")
                 full_spec = spec
-                spec = inference_spec(full_spec,doc["source_name"])
+                # The only filename-dependent schema choice is the series prefix.
+                series = spec.get("series") or doc["source_name"]
+                variant = any(series.startswith(s) for s in spec["prefixes"])
+                if variant not in variants:
+                    scoped = inference_spec(full_spec,doc["source_name"])
+                    model = ExtractionSpec.model_validate({k:v for k,v in scoped.items() if k!="json_schema"})
+                    variants[variant] = scoped, model, model.validator()
+                spec, spec_model, validator = variants[variant]
             async with self.decode_semaphore:
                 image, mime = await asyncio.to_thread(self._image_bytes, Path(doc["storage_path"]))
             primary_model=self.provider.primary_model() if hasattr(self.provider,"primary_model") else self.settings.nvidia_primary_model
-            fallback_model=(self.provider.fallback_model() if hasattr(self.provider,"fallback_model") else self.settings.nvidia_fallback_model)
+            fallback_model=(self.provider.fallback_model() if hasattr(self.provider,"fallback_model") else self.settings.nvidia_fallback_model if self.settings.nvidia_api_key else "")
             selected_model=primary_model
-            spec_model=ExtractionSpec.model_validate({k:v for k,v in spec.items() if k != "json_schema"})
+            if not project:
+                spec_model=ExtractionSpec.model_validate({k:v for k,v in spec.items() if k != "json_schema"})
+                validator=spec_model.validator()
 
             def validated_records(response):
                 if str(response.get("finish_reason") or "").lower() in ("length","max_tokens"):
@@ -1012,11 +1054,12 @@ class BatchService:
                 found=parsed["records"]
                 if not isinstance(found,list) or (not found and not spec_model.allow_empty_records):
                     raise ValueError("No records")
-                validator=spec_model.validator()
                 for record in found:
                     validator.model_validate(record, strict=True)
                     if project:
                         validate_evidence(record,full_spec)
+                        if not any(record.get(f.name) not in (None,"",[],{}) for f in spec_model.fields):
+                            record["_unresolved_reason"] = record.get("_unresolved_reason") or "No readable values returned."
                     for field, entries in spec_model.dictionaries.items():
                         value=record.get(field)
                         if isinstance(value,str) and value in entries:
@@ -1025,7 +1068,9 @@ class BatchService:
                 return found
 
             if project:
-                result, records, selected_model = await routed(self,doc,image,mime,spec,validated_records,spec_model.fields)
+                result, records, selected_model = await routed(
+                    self,doc,image,mime,spec,validated_records,spec_model.fields,
+                    {**full_spec.get("routing",{}), "type":full_spec.get("type_hint")})
                 unresolved = records is None
                 if unresolved:
                     records = [{"_unresolved_reason":"Invalid or truncated response. Check the source before retrying."}]
@@ -1040,10 +1085,9 @@ class BatchService:
             else:
                 try:
                     result=await self.provider.extract_spec(primary_model,image,mime,spec)
-                except ProviderError as primary_error:
-                    # Never cross-route quota, rate-limit, authentication or access-denied failures.
-                    if (not self.settings.enable_fallback_model or not fallback_model or primary_model==fallback_model or primary_error.quota_exhausted or
-                        primary_error.status_code in (401,403,402,404,429)):
+                except ProviderError:
+                    if (not self.settings.enable_fallback_model or not fallback_model or primary_model==fallback_model or
+                            (hasattr(self.provider,"verified_models") and fallback_model not in self.provider.verified_models())):
                         raise
                     selected_model=fallback_model
                     result=await self.provider.extract_spec(fallback_model,image,mime,spec)
@@ -1098,6 +1142,17 @@ class BatchService:
                 rows_to_store.append((doc["batch_id"], document_id, n,
                                       json.dumps(record, ensure_ascii=False), int(row_unresolved)))
             async with self._db() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                if project and doc["attempts"]:
+                    saved = await db.execute_fetchall(
+                        "SELECT data_json FROM records WHERE document_id=? ORDER BY record_index",(document_id,))
+                    if saved and (len(saved)!=len(records) or any(
+                        v is not None and row.get(k)!=v for old,row in zip(saved,records)
+                        for k,v in json.loads(old[0]).items() if not k.startswith("_"))):
+                        await db.execute("UPDATE documents SET status='unresolved',error='Retry disagrees with saved evidence. Original retained.',completed_at=CURRENT_TIMESTAMP WHERE id=?",(document_id,))
+                        await db.commit()
+                        await self._update_batch_status(batch_id)
+                        return
                 await db.executemany(
                     "INSERT OR REPLACE INTO records(batch_id,document_id,record_index,data_json,unresolved) VALUES(?,?,?,?,?)",
                     rows_to_store,
@@ -1107,8 +1162,20 @@ class BatchService:
                 issue=next((r.get("_unresolved_reason") for r in records if r.get("_unresolved_reason")),None)
                 await db.execute("UPDATE documents SET status=?,error=?,completed_at=CURRENT_TIMESTAMP WHERE id=?", (status,issue,document_id))
                 await db.commit()
+        except Standby as exc:
+            async with self._db() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                await db.execute("UPDATE documents SET status=CASE WHEN (SELECT status FROM batches WHERE id=batch_id)='cancelled' THEN 'cancelled' ELSE 'queued' END,error=? WHERE id=?",
+                                 (str(exc),document_id))
+                updated = await db.execute("UPDATE batches SET status='waiting',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status NOT IN ('paused','cancelled','waiting')", (batch_id,))
+                if updated.rowcount:
+                    await db.execute("INSERT OR REPLACE INTO routing_wait VALUES(?,?,?)",(batch_id,exc.until,str(exc)))
+                await db.commit()
+            self.checkpoints.set()
+            return
         except BudgetReached as exc:
             async with self._db() as db:
+                await db.execute("DELETE FROM routing_wait WHERE batch_id=?", (doc["batch_id"],))
                 await db.execute("UPDATE batches SET status='paused' WHERE id=? AND status!='cancelled'", (doc["batch_id"],))
                 await db.execute("UPDATE documents SET status=CASE WHEN (SELECT status FROM batches WHERE id=batch_id)='cancelled' THEN 'cancelled' ELSE 'queued' END,error=? WHERE id=?", (str(exc),document_id))
                 await db.commit()
@@ -1124,16 +1191,50 @@ class BatchService:
                     if pause:
                         message = "Provider paused. " + message
                 await db.execute("UPDATE documents SET status='failed',error=?,completed_at=CURRENT_TIMESTAMP WHERE id=?", (message[:500], document_id))
-                if pause:
+                if pause and not doc["models"]:
                     self.provider_ready.clear()
                     await db.execute("INSERT INTO runtime_flags(name,value) VALUES('provider_paused','1') ON CONFLICT(name) DO UPDATE SET value='1'")
                 await db.commit()
         await self._update_batch_status(doc["batch_id"])
 
     async def provider_paused(self) -> bool:
-        return not self.provider_ready.is_set()
+        if not self.provider_ready.is_set():
+            return True
+        async with self._db() as db:
+            return bool(await db.execute_fetchall("SELECT 1 FROM routing_wait LIMIT 1"))
+
+    async def _recover(self):
+        while True:
+            await self.checkpoints.wait()
+            await asyncio.sleep(max(.1,self.settings.batch_worker_poll_seconds))
+            try:
+                await self._wake_batches()
+            except (sqlite3.OperationalError, OSError):
+                # SQLite busy or a temporarily disconnected storage volume.
+                await asyncio.sleep(2)
+
+    async def _wake_batches(self, manual=False):
+        ids = []
+        async with self._db() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            waits = await db.execute_fetchall("SELECT batch_id,until FROM routing_wait")
+            for batch,until in waits:
+                if not manual and until>time.time():
+                    continue
+                updated = await db.execute("UPDATE batches SET status='processing' WHERE id=? AND status='waiting'",(batch,))
+                await db.execute("DELETE FROM routing_wait WHERE batch_id=?",(batch,))
+                if updated.rowcount:
+                    ids.extend(row[0] for row in await db.execute_fetchall(
+                        "SELECT id FROM documents WHERE batch_id=? AND status='queued' ORDER BY position",(batch,)))
+            await db.commit()
+            if not waits:
+                self.checkpoints.clear()
+        for item in ids:
+            self.queue.put_nowait(item)
+        return len(ids)
 
     async def resume_provider(self):
+        resumed = await self._wake_batches(manual=True)
         async with self._db() as db:
             await db.execute("INSERT INTO runtime_flags(name,value) VALUES('provider_paused','0') ON CONFLICT(name) DO UPDATE SET value='0'")
             async with db.execute("SELECT id FROM documents WHERE batch_id IN (SELECT id FROM batches WHERE status NOT IN ('cancelled','paused')) AND status='failed' AND (error LIKE 'Provider paused.%' OR error LIKE '%quota or credits are exhausted%' OR error LIKE '%rate limit retries exhausted%') ORDER BY batch_id,position") as cur:
@@ -1143,10 +1244,13 @@ class BatchService:
                 await db.execute(f"UPDATE documents SET status='queued',error=NULL WHERE id IN ({marks})",ids)
                 await db.execute(f"UPDATE batches SET status='processing',updated_at=CURRENT_TIMESTAMP WHERE id IN (SELECT batch_id FROM documents WHERE id IN ({marks}))",ids)
             await db.commit()
+            if not self.provider_ready.is_set():
+                ids = list(dict.fromkeys(ids + [r[0] for r in await db.execute_fetchall(
+                    "SELECT id FROM documents WHERE status='queued' AND batch_id NOT IN (SELECT batch_id FROM project_batches)")]))
         self.provider_ready.set()
         for document_id in ids:
             self.queue.put_nowait(document_id)
-        return {"resumed_documents":len(ids)}
+        return {"resumed_documents":resumed+len(ids)}
 
     def _image_bytes(self, path: Path):
         with Image.open(path) as im:
@@ -1154,8 +1258,11 @@ class BatchService:
             if w > self.settings.image_max_dimension or h > self.settings.image_max_dimension or w*h > self.settings.image_max_pixels:
                 raise ValueError("Image dimensions exceed configured safety limits.")
             im.load()
-            # Lossless encoding reduces upload bytes without shrinking or blurring archival text.
-            out = io.BytesIO(); im.convert("RGB").save(out, format="PNG", optimize=True)
+            # Re-encode pixels only. Never forward EXIF, filenames or embedded metadata.
+            pixels = ImageOps.exif_transpose(im).convert("RGB")
+            pixels.info.clear()
+            out = io.BytesIO()
+            pixels.save(out, format="PNG", compress_level=4)
         return out.getvalue(), "image/png"
 
     async def _update_batch_status(self, batch_id: str):
@@ -1164,8 +1271,8 @@ class BatchService:
             async with db.execute("SELECT status,COUNT(*) FROM documents WHERE batch_id=? GROUP BY status", (batch_id,)) as cur:
                 counts = dict(await cur.fetchall())
             remaining = sum(v for k,v in counts.items() if k in ("queued", "processing"))
-            status = "processing" if remaining else ("partial" if counts.get("failed") or counts.get("unresolved") or counts.get("cancelled") else "complete")
-            await db.execute("UPDATE batches SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status NOT IN ('cancelled','paused')", (status,batch_id))
+            status = "processing" if remaining else ("partial" if not counts.get("complete") or counts.get("failed") or counts.get("unresolved") or counts.get("cancelled") else "complete")
+            await db.execute("UPDATE batches SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status NOT IN ('cancelled','paused','waiting')", (status,batch_id))
             await db.commit()
 
     async def batch_status(self, batch_id: str) -> dict[str, Any]:
@@ -1177,6 +1284,8 @@ class BatchService:
                 counts = dict(await cur.fetchall())
             async with db.execute("SELECT id,source_name,page,status,attempts,error,position FROM documents WHERE batch_id=? ORDER BY position", (batch_id,)) as cur:
                 docs = [dict(row) for row in await cur.fetchall()]
+            waits = await db.execute_fetchall("SELECT until,reason FROM routing_wait WHERE batch_id=?", (batch_id,))
+            wait = {"reason":waits[0][1],"until":waits[0][0] if math.isfinite(waits[0][0]) else None} if waits else None
             details = await db.execute_fetchall("SELECT project_id,version,budget,models,series,(SELECT count(*) FROM requests WHERE batch_id=?) AS used, (SELECT count(*) FROM duplicate_sources WHERE batch_id=?) AS duplicates FROM project_batches WHERE batch_id=?", (batch_id,batch_id,batch_id))
             async with db.execute("SELECT MIN(started_at) FROM documents WHERE batch_id=? AND started_at IS NOT NULL",(batch_id,)) as cur:
                 first_start=(await cur.fetchone())[0]
@@ -1189,10 +1298,12 @@ class BatchService:
                 end = datetime.now(timezone.utc) if normalized["queued"]+normalized["processing"] else datetime.fromisoformat(batch["updated_at"]).replace(tzinfo=timezone.utc)
                 elapsed=max(0.0,(end-started).total_seconds())
             except ValueError: pass
-        throughput=(normalized["complete"]+normalized["unresolved"]+normalized["excluded"])/(elapsed/60) if elapsed>0 else 0.0
+        throughput=normalized["complete"]/(elapsed/60) if elapsed>0 else 0.0
         remaining=normalized["queued"]+normalized["processing"]
         eta=(remaining/(throughput/60)) if throughput>0 and remaining else (0.0 if remaining==0 else None)
-        return {"batch_id":batch["id"],"project":dict(details[0]) if details else None,"status":batch["status"],"total":batch["total"],"uploaded_bytes":batch["uploaded_bytes"],
+        if remaining and batch["status"] in ("paused","waiting"):
+            eta=None
+        return {"batch_id":batch["id"],"waiting":wait,"project":dict(details[0]) if details else None,"status":batch["status"],"total":batch["total"],"uploaded_bytes":batch["uploaded_bytes"],
                 "created_at":batch["created_at"],"updated_at":batch["updated_at"],"counts":normalized,"documents":docs,"elapsed_seconds":round(elapsed),
                 "throughput_per_minute":round(throughput,2),"eta_seconds":round(eta) if eta is not None else None}
 
@@ -1246,13 +1357,15 @@ class BatchService:
 
     async def pause(self,batch_id):
         async with self._db() as db:
-            await db.execute("UPDATE batches SET status='paused' WHERE id=? AND status IN ('queued','processing')",(batch_id,))
+            await db.execute("DELETE FROM routing_wait WHERE batch_id=?",(batch_id,))
+            await db.execute("UPDATE batches SET status='paused' WHERE id=? AND status IN ('queued','processing','waiting')",(batch_id,))
             await db.commit()
 
     async def cancel(self, batch_id: str):
         async with self._db() as db:
             async with db.execute("SELECT 1 FROM batches WHERE id=?", (batch_id,)) as cur:
                 if not await cur.fetchone(): raise KeyError("Batch not found.")
+            await db.execute("DELETE FROM routing_wait WHERE batch_id=?",(batch_id,))
             await db.execute("UPDATE batches SET status='cancelled',updated_at=CURRENT_TIMESTAMP WHERE id=?", (batch_id,))
             await db.execute("UPDATE documents SET status='cancelled' WHERE batch_id=? AND status='queued'", (batch_id,))
             await db.commit()
@@ -1281,7 +1394,7 @@ class BatchService:
     async def retry(self, batch_id: str, document_id: str | None = None):
         async with self._db() as db:
             sql = ("SELECT id FROM documents WHERE batch_id=? AND status IN ('failed','unresolved') "
-                   "AND batch_id IN (SELECT id FROM batches WHERE status NOT IN ('paused','cancelled'))")
+                   "AND batch_id IN (SELECT id FROM batches WHERE status NOT IN ('paused','cancelled','waiting'))")
             args: tuple = (batch_id,)
             if document_id:
                 sql += " AND id=?"; args += (document_id,)

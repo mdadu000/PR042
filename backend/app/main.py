@@ -19,11 +19,13 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .config import get_settings
 from . import projects
-from .provider import NVIDIAProvider, ProviderError, single_attempt
+from .performance import performance
+from .verification import probe
+from .provider import NVIDIAProvider, ProviderError
 from .ai_engine import AIEngine
 from .batches import BatchService, GuidelineResponseError, suggest_mappings, _parse_guideline_response
 from .schemas import ExtractionSpec
-from .saved_guidelines import (GuidelineChanged, check_revision, detail, fields_for_template,
+from .saved_guidelines import (GuidelineChanged, check_revision, delete_guideline, detail, fields_for_template,
                                read_spec, saved_guidelines)
 
 settings = get_settings()
@@ -94,7 +96,7 @@ class SettingsUpdate(BaseModel):
     primary_model: str = Field(min_length=2, max_length=200)
     fallback_model: str = Field(default="", max_length=200)
     primary_provider: Literal["auto", "nvidia", "gemini", "groq"] = "auto"
-    max_concurrency: int = Field(ge=1, le=10)
+    max_concurrency: int = Field(ge=1, le=64)
     requests_per_minute: int = Field(ge=1, le=300)
     processing_mode: Literal["automatic"] = "automatic"
     enable_fallback_model: bool = False
@@ -112,13 +114,20 @@ async def _settings_payload():
     return {"api_key_configured":any_ready,"primary_provider":settings.ai_provider,"primary_model":provider.primary_model(),
             "fallback_model":provider.fallback_model(),"max_concurrency":settings.max_concurrency,
             "requests_per_minute":settings.requests_per_minute,"processing_mode":saved.get("processing_mode","automatic"),
-            "enable_fallback_model":settings.enable_fallback_model,"provider_paused":await batch_service.provider_paused(),
+            "enable_fallback_model":settings.enable_fallback_model,"provider_paused":not batch_service.provider_ready.is_set(),
             "max_batch_files":settings.max_batch_files,"max_batch_mb":settings.max_batch_mb,
             "max_guideline_mb":settings.max_guideline_mb,"max_template_mb":settings.max_template_mb,
             "max_image_mb":settings.max_image_mb,"max_pdf_mb":settings.max_pdf_mb,
             "concurrent_uploads":settings.concurrent_uploads,"min_free_disk_gb":settings.min_free_disk_gb,
             "usage":{"requests_with_usage":usage[0],"prompt_tokens":usage[1],"completion_tokens":usage[2],"total_tokens":usage[1]+usage[2]},
-            "providers":catalogs,"verified_models":provider.verified_models(),"cooldowns":cooldowns}
+            "enable_all_verified_models":settings.enable_all_verified_models,
+            "automatic":settings.ai_routing_mode=="adaptive_parallel","max_approved_models":settings.max_approved_models,
+            "free_tier_only":settings.free_tier_only,"providers":catalogs,"verified_models":provider.verified_models(),"cooldowns":cooldowns}
+
+
+@app.get("/api/performance")
+async def get_performance(batch_id: str | None = None):
+    return await performance(batch_service,batch_id)
 
 
 @app.get("/api/settings")
@@ -178,11 +187,32 @@ async def get_project(pid:str,version:int):
         raise HTTPException(404,str(exc)) from None
 
 
+@app.delete("/api/projects/{pid}")
+@app.delete("/api/projects/{pid}/{version}")
+async def remove_project(pid: str, version: int | None = None, if_match: str | None = Header(None)):
+    try:
+        return await projects.delete_project(batch_service,pid,version,if_match)
+    except KeyError:
+        raise HTTPException(404,"Project or version not found. Refresh the project list.") from None
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from None
+
+
 @app.get("/api/projects/{pid}/{version}/original/{kind}")
 async def project_original(pid:str,version:int,kind:Literal["guideline","reference"]):
     p = await get_project(pid,version)
     info = p[kind]
     return FileResponse(projects.original(batch_service,kind+"s",info), filename=info["name"])
+
+
+@app.get("/api/projects/{pid}/{version}/original/guidelines/{index}")
+async def project_guideline_original(pid:str,version:int,index:int):
+    p = await get_project(pid,version)
+    guides = p.get("guidelines") or [p["guideline"]]
+    if not 0 <= index < len(guides):
+        raise HTTPException(404,"Guideline document not found.")
+    info = guides[index]
+    return FileResponse(projects.original(batch_service,"guidelines",info), filename=info["name"])
 
 
 @app.get("/api/projects/{pid}/{version}/visuals/{index}")
@@ -215,7 +245,8 @@ async def review_visual(pid:str,version:int,index:int,payload:VisualReview):
         except (KeyError,IndexError,ValueError,OSError):
             raise HTTPException(404,"Missing or changed example. Restore the original guideline.") from None
         async with batch_service._db() as db:
-            ids = [p["fingerprint"],p["guideline"]["sha256"],*p.get("legacy_ids",[])]
+            source_sha = p["guide"]["placements"][index].get("guideline_sha256",p["guideline"]["sha256"])
+            ids = [p["fingerprint"],source_sha,*p.get("legacy_ids",[])]
             marks = ",".join("?" for _ in ids)
             saved=await db.execute_fetchall(f"SELECT result_json FROM guideline_sections WHERE kind='visual' AND section_key=? AND checksum IN ({marks})",
                                            (key,*ids))
@@ -223,26 +254,28 @@ async def review_visual(pid:str,version:int,index:int,payload:VisualReview):
                 return {"cached":True,"interpretation":json.loads(saved[0][0])}
             if await db.execute_fetchall("SELECT until FROM cooldowns WHERE provider=? AND until>CAST(strftime('%s','now') AS INTEGER)",(payload.model.split(":")[0],)):
                 raise HTTPException(429,"The provider is cooling down.")
-            token=single_attempt.set(True)
             try:
                 result=await _call(lambda:provider.interpret_guidelines(payload.model,context,[image]))
                 part=_parse_guideline_response(result,"visual example")
             except (GuidelineResponseError,ProviderError):
                 raise HTTPException(422,"The example could not be interpreted. Review it manually.") from None
-            finally:
-                single_attempt.reset(token)
             raw=part.model_dump_json(exclude_none=True)
             await db.execute("INSERT OR IGNORE INTO guideline_sections(checksum,section_key,kind,source_ref,result_json) VALUES(?,?,'visual',?,?)",
-                             (p["guideline"]["sha256"],key,str(index),raw))
+                             (source_sha,key,str(index),raw))
             await db.commit()
             return {"cached":False,"interpretation":json.loads(raw)}
 
 
 @app.post("/api/projects")
-async def prepare_project(name:str=Form(...),guideline:UploadFile|None=File(None),reference:UploadFile|None=File(None),
+async def prepare_project(name:str=Form(...),guidelines:list[UploadFile]=File(default=[]),
+                          guideline:UploadFile|None=File(None),reference:UploadFile|None=File(None),
                           selected:str=Form(""),project_id:str=Form(""),version:int=Form(0)):
     try:
-        return await projects.prepare(batch_service,name,guideline,reference,selected,project_id,version)
+        if len(guidelines)>3:
+            raise HTTPException(422,"Upload no more than three guideline documents.")
+        files=[item for item in guidelines if item.filename] or ([guideline] if guideline and guideline.filename else [])
+        return await projects.prepare(batch_service,name,ref_file=reference,selected=selected, pid=project_id,
+                                      base=version,guideline_files=files)
     except (ValidationError, UnicodeError):
         raise HTTPException(422,"Check guideline encoding and extraction schema.") from None
     except ValueError as exc:
@@ -418,6 +451,22 @@ async def load_saved_guideline(spec_id: str):
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     return {**detail(spec_id,spec), "source_name": row[0], "created_at": row[1]}
+
+
+@app.delete("/api/guidelines/{spec_id}")
+async def remove_saved_guideline(spec_id: str, if_match: str | None = Header(None)):
+    try:
+        async with batch_service._db() as db:
+            await delete_guideline(db,spec_id,if_match)
+    except KeyError:
+        raise HTTPException(404,"Saved guideline not found. Refresh the list.") from None
+    except GuidelineChanged as exc:
+        raise HTTPException(409,str(exc)) from None
+    for job_id,job in list(guideline_jobs.items()):
+        if (job.get("result") or {}).get("spec_id")==spec_id:
+            guideline_jobs.pop(job_id,None)
+            guideline_retry_functions.pop(job_id,None)
+    return {"deleted":spec_id}
 
 
 @app.put("/api/guidelines/{spec_id}")
@@ -614,7 +663,7 @@ class ExtractRequest(BaseModel):
 
 def _model(candidate: str | None) -> str:
     allowed={settings.nvidia_primary_model,settings.nvidia_fallback_model,settings.nvidia_alternative_model,
-        settings.nvidia_small_model,settings.nvidia_omni_model,settings.nvidia_glm_model,settings.gemini_model,
+        settings.nvidia_small_model,settings.nvidia_omni_model,settings.nvidia_glm_model,settings.gemini_model,settings.gemini_flash_model,
         settings.groq_vision_model,settings.groq_text_model,settings.groq_fast_text_model}
     if candidate and candidate not in allowed and not any(candidate.startswith(f"{p}:") for p in ("nvidia","gemini","groq")):
         raise HTTPException(400,"Model must match a configured provider candidate.")
@@ -673,34 +722,21 @@ class VisionCheck(BaseModel):
 
 @app.post("/api/provider/verify-vision")
 async def verify_vision(payload:VisionCheck):
+    return await _verify(payload,True)
+
+
+@app.post("/api/provider/verify")
+async def verify_candidate(payload: VisionCheck):
+    return await _verify(payload,False)
+
+
+async def _verify(payload,vision_only):
     if not payload.free_synthetic_request_authorized:
         raise HTTPException(403,"Confirm authorization for one free synthetic request.")
-    fixture = Path(__file__).resolve().parents[1]/"tests"/"fixtures"
-    expected = json.loads((fixture/"synthetic_multilingual_expected.json").read_text(encoding="utf8"))["records"]
     try:
-        key = provider.validate_vision(payload.model)
+        return await probe(batch_service,payload.model,vision_only)
     except ProviderError as exc:
-        raise HTTPException(422,str(exc)) from None
-    async with batch_service._db() as db:
-        rows = await db.execute_fetchall("SELECT until FROM cooldowns WHERE provider=? AND until>CAST(strftime('%s','now') AS INTEGER)",(key.split(":")[0],))
-        if rows:
-            raise HTTPException(429,"Provider is cooling down. Try again later.")
-    token = single_attempt.set(True)
-    try:
-        result = await _call(lambda: provider.test_image(key,(fixture/"synthetic_multilingual.png").read_bytes(),"image/png"))
-    finally:
-        single_attempt.reset(token)
-    try:
-        actual = json.loads(result["text"])["records"]
-        valid = [{field:row.get(field) for field in expected[0]} for row in actual] == expected
-    except (ValueError,TypeError,KeyError,AttributeError):
-        valid = False
-    item = {"model":key,"task":"vision","valid":valid,"http":200}
-    with (settings.storage_dir/"provider-checks.jsonl").open("a",encoding="utf8") as stream:
-        stream.write(json.dumps(item)+"\n")
-    provider.checks[(key,"vision")]=item
-    provider.model_checks[key]="vision passed" if valid else "synthetic values differed"
-    return {"model":key, "valid":valid}
+        raise HTTPException(exc.status_code or 503,str(exc)) from None
 
 
 @app.post("/api/provider/test")

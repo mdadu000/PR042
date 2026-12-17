@@ -30,3 +30,47 @@ it('restores a review draft, keeps case-only labels distinct and saves the appro
   await waitFor(()=>expect(change).toHaveBeenCalledWith(expect.objectContaining({status:'approved'})))
   expect(calls.mock.calls.filter(x=>x[1]?.method==='POST')).toHaveLength(1)
 })
+
+it('submits up to three guideline documents together',async()=>{
+  const project={project_id:'combined',version:1,name:'Combined',status:'review',selected:'',choices:[],
+    guidelines:[{name:'rules.pdf'},{name:'fields.docx'},{name:'exceptions.md'}],guideline:{name:'rules.pdf'},
+    reference:{name:'reference.xlsx'},template:{columns:[],sheets:[]},
+    guide:{rules:[],warnings:[],placements:[],conditional_fields:[],definitions:{},classification:{},checkpoints:[]},mappings:{}}
+  let uploaded:string[]=[]
+  const fetchMock=vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
+    if(input==='/api/projects'&&init?.method==='POST'){
+      const body=init.body as FormData
+      uploaded=body.getAll('guidelines').map(value=>(value as File).name)
+      return Response.json(project)
+    }
+    if(input==='/api/projects')return Response.json([])
+    throw Error(String(input))
+  })
+  vi.stubGlobal('fetch',fetchMock)
+  render(<Projects locked={false} onChange={vi.fn()}/>)
+  fireEvent.change(screen.getByLabelText('Project name'),{target:{value:'Combined'}})
+  const input=screen.getByLabelText(/Guidelines · up to 3 documents/) as HTMLInputElement
+  fireEvent.change(input,{target:{files:[
+    new File(['rules'],'rules.pdf'),new File(['fields'],'fields.docx'),new File(['exceptions'],'exceptions.md')
+  ]}})
+  fireEvent.change(screen.getByLabelText('Reference Excel · examples or blank template'),{
+    target:{files:[new File(['reference'],'reference.xlsx')]}})
+  expect(input.files).toHaveLength(3)
+  fireEvent.submit(input.closest('form')!)
+  await waitFor(()=>expect(uploaded).toEqual(['rules.pdf','fields.docx','exceptions.md']))
+})
+
+it('blocks more than three guideline documents before upload',async()=>{
+  const fetchMock=vi.fn(async(_input:RequestInfo|URL,init?:RequestInit)=>Response.json([]))
+  vi.stubGlobal('fetch',fetchMock)
+  render(<Projects locked={false} onChange={vi.fn()}/>)
+  fireEvent.change(screen.getByLabelText('Project name'),{target:{value:'Too many'}})
+  fireEvent.change(screen.getByLabelText(/Guidelines · up to 3 documents/),{target:{files:[
+    new File(['1'],'one.txt'),new File(['2'],'two.txt'),new File(['3'],'three.txt'),new File(['4'],'four.txt')
+  ]}})
+  fireEvent.change(screen.getByLabelText('Reference Excel · examples or blank template'),{
+    target:{files:[new File(['reference'],'reference.xlsx')]}})
+  fireEvent.submit(screen.getByLabelText(/Guidelines · up to 3 documents/).closest('form')!)
+  expect(await screen.findByRole('alert')).toHaveTextContent('no more than three')
+  expect(fetchMock.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(0)
+})

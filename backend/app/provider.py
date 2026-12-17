@@ -144,7 +144,7 @@ class NVIDIAProvider:
                     raise ProviderError(f"NVIDIA rejected the request (HTTP {status or 'unknown'}). {detail}",status_code=status,attempts=attempt+1) from None
                 if single_attempt.get() or attempt >= self.settings.max_retries:
                     detail = "rate limit" if status == 429 else "temporary service error"
-                    raise ProviderError(f"NVIDIA {detail} retries exhausted.",quota_exhausted=(status==429 and not single_attempt.get()),status_code=status,attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
+                    raise ProviderError(f"NVIDIA {detail} retries exhausted.",quota_exhausted=(status==429 and (not single_attempt.get() or any(t in str(exc).lower() for t in ("per day","daily quota","requests/day","tokens/day")))),status_code=status,attempts=attempt+1,retry_after=retry_delay(exc,attempt)) from None
                 await asyncio.sleep(retry_delay(exc,attempt))
             except (APITimeoutError, APIConnectionError):
                 if single_attempt.get() or attempt >= self.settings.max_retries:
@@ -199,7 +199,7 @@ class NVIDIAProvider:
                     "Include short evidence excerpts in the evidence property when present in the schema.\n"
                     "Language policy: " + spec.get("language_policy", "Preserve the source language.") + "\n"
                     "Client missing-value rule: " + json.dumps(spec.get("missing_value"), ensure_ascii=False) + "\n"
-                    "Approved rules:\n" + rules + "\nApproved JSON specification:\n" + json.dumps(schema, ensure_ascii=False))
+                    "Approved rules:\n" + rules)
         msg = [{"role": "user", "content": [{"type": "text", "text": guidance},
                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}]}]
         response_format={"type": "json_schema", "json_schema": {"name": "document_records", "strict": True, "schema": schema}}
@@ -207,6 +207,7 @@ class NVIDIAProvider:
         # response_format parameter. Ask for JSON and validate with Pydantic.
         if model in (self.settings.nvidia_glm_model,self.settings.nvidia_omni_model,"qwen/qwen4-35b-a3b",self.settings.nvidia_alternative_model):
             response_format={"type":"json_object"}
+            msg[0]["content"][0]["text"] += "\nApproved schema:\n"+json.dumps(schema,ensure_ascii=False,separators=(",",":"))
         return await self._timed_result(model=model, messages=msg,
             response_format=response_format,
             max_tokens=self.settings.max_completion_tokens,

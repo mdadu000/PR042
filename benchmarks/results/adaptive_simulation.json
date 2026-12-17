@@ -1,0 +1,110 @@
+[
+  {
+    "pages": 100,
+    "seconds": 2.93,
+    "per_minute": 2047.62,
+    "peak": 4,
+    "requests": 101,
+    "per_success": 1.01,
+    "recovered": 1,
+    "exact_export_rows": 100,
+    "models": [
+      {
+        "model": "a:fast",
+        "requests": 58,
+        "errors": 0,
+        "ms": 9.2
+      },
+      {
+        "model": "a:medium",
+        "requests": 24,
+        "errors": 0,
+        "ms": 39.9
+      },
+      {
+        "model": "b:slow",
+        "requests": 14,
+        "errors": 0,
+        "ms": 103.9
+      },
+      {
+        "model": "c:fast",
+        "requests": 5,
+        "errors": 1,
+        "ms": 28.2
+      }
+    ]
+  },
+  {
+    "pages": 1000,
+    "seconds": 28.818,
+    "per_minute": 2082.03,
+    "peak": 7,
+    "requests": 1010,
+    "per_success": 1.01,
+    "recovered": 10,
+    "exact_export_rows": 1000,
+    "models": [
+      {
+        "model": "a:fast",
+        "requests": 322,
+        "errors": 4,
+        "ms": 9.2
+      },
+      {
+        "model": "a:medium",
+        "requests": 238,
+        "errors": 3,
+        "ms": 40.9
+      },
+      {
+        "model": "b:slow",
+        "requests": 145,
+        "errors": 1,
+        "ms": 103.3
+      },
+      {
+        "model": "c:fast",
+        "requests": 305,
+        "errors": 2,
+        "ms": 25.4
+      }
+    ]
+  },
+  {
+    "pages": 2000,
+    "seconds": 76.732,
+    "per_minute": 1563.88,
+    "peak": 7,
+    "requests": 2020,
+    "per_success": 1.01,
+    "recovered": 20,
+    "exact_export_rows": 2000,
+    "models": [
+      {
+        "model": "a:fast",
+        "requests": 677,
+        "errors": 13,
+        "ms": 13.7
+      },
+      {
+        "model": "a:medium",
+        "requests": 400,
+        "errors": 4,
+        "ms": 41.2
+      },
+      {
+        "model": "b:slow",
+        "requests": 247,
+        "errors": 1,
+        "ms": 104.0
+      },
+      {
+        "model": "c:fast",
+        "requests": 696,
+        "errors": 2,
+        "ms": 27.7
+      }
+    ]
+  }
+]
