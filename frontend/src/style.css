@@ -380,3 +380,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .p14-notes { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 12px 0; background: #f8fbfa; }
 .p14-notes p { margin: 6px 0; font-size: 12px; line-height: 1.5; }
 .column-restricted { border-left: 3px solid #db9a3b; padding-left: 8px; background: #fffaf0; border-radius: 4px; }
+
+.built-in-card{display:flex;align-items:flex-start;gap:10px;margin:10px 0 12px;padding:11px 12px;border:1px solid #bfe3d6;border-radius:11px;background:#f0f9f5;color:#245c4f}
+.built-in-card svg{flex-shrink:0;margin-top:1px;color:#16836d}
+.built-in-card>div{display:flex;flex-direction:column;gap:3px}
+.built-in-card b{font-size:12px}
+.built-in-card span{font-size:11px;line-height:1.45;color:#456b62}

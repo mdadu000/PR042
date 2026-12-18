@@ -52,6 +52,7 @@ async def lifespan(_: FastAPI):
         await db.execute("CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         await db.commit()
     await batch_service.initialize()
+    await projects.ensure_default(batch_service)
     yield
     await batch_service.close()
     await provider.close()
@@ -202,9 +203,10 @@ async def list_projects():
 @app.get("/api/projects/{pid}/{version}")
 async def get_project(pid: str, version: int):
     try:
-        return await projects.profile(batch_service, pid, version)
+        p = await projects.profile(batch_service, pid, version)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
+    return {**p, "built_in": projects.is_default_profile(p)}
 
 
 @app.delete("/api/projects/{pid}")

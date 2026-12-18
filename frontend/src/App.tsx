@@ -74,6 +74,7 @@ export default function App() {
   const [budget, setBudget] = useState(100)
   const [series, setSeries] = useState('')
   const [clientException, setClientException] = useState(false)
+  const [doNotKeyException, setDoNotKeyException] = useState(false)
   const [typeHint, setTypeHint] = useState('')
   const [approvedModels, setApprovedModels] = useState<string[] | null>(null)
   const [automatic, setAutomatic] = useState<boolean | null>(null)
@@ -213,6 +214,7 @@ export default function App() {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
           version: project.version, models, mode, automatic: autoRoute, fallback: autoRetry, series, document_type: typeHint,
           series_id: project.p14 ? series.trim() : '', client_exception_confirmed: project.p14 ? clientException : false,
+          do_not_key_exception: project.p14 ? doNotKeyException : false,
           budget, external_authorized: externalConsent, free_usage_confirmed: free,
         }),
       })
@@ -359,7 +361,7 @@ export default function App() {
 
     <main className="page-wrap">
       {page === 'dashboard' ? <>
-        <section className="hero-row"><div><div className="kicker"><Sparkles size={14} /> HISTORICAL DOCUMENT EXTRACTION</div><h1>From archive to <span>organized records.</span></h1><p>Compile client guidelines locally, review the field specification and extract records with your configured API keys.</p></div><div className="hero-note"><ShieldCheck size={18} /><span>Guidelines compiled locally<br /><b>Cloud extraction uses configured keys only</b></span></div></section>
+        <section className="hero-row"><div><div className="kicker"><Sparkles size={14} /> HISTORICAL DOCUMENT EXTRACTION</div><h1>From archive to <span>organized records.</span></h1><p>Drop scans and extract with the built-in P14_042 format — no guideline upload needed. Custom guidelines remain optional.</p></div><div className="hero-note"><ShieldCheck size={18} /><span>Guidelines compiled locally<br /><b>Cloud extraction uses configured keys only</b></span></div></section>
 
         {!connected && <div className="notice notice-error"><CloudOff size={18} /><div><b>Backend unavailable</b><span>Start the local API service to compile projects or access saved batches.</span></div></div>}
         {settings?.provider_paused && <div className="notice notice-warn"><AlertCircle size={19} /><div><b>Provider queue paused</b><span>Completed results are saved. Check the failed page for details, then resume when the service is available.</span></div><button className="button button-outline" onClick={() => void runTask(resumeProvider)}>Resume queue</button></div>}
@@ -370,7 +372,7 @@ export default function App() {
 
         <div className="dashboard-grid">
           <div className="workflow-stack">
-            <Projects locked={loading} onChange={p => { setProject(p); setExternalConsent(false); setFree(false); setSeries(p?.p14 ? (p.series_id || '') : ''); setClientException(!!p?.client_exception_confirmed); setTypeHint(''); setApprovedModels(null) }} />
+            <Projects locked={loading} onChange={p => { setProject(p); setExternalConsent(false); setFree(false); setSeries(p?.p14 ? (p.series_id || p.p14.series || '') : ''); setClientException(!!p?.client_exception_confirmed); setDoNotKeyException(!!(p?.do_not_key_exception || p?.built_in)); setTypeHint(''); setApprovedModels(null) }} />
 
             <section className="panel workflow-panel">
               <div className="panel-heading"><div className="step-badge">02</div><div><h2>Document images</h2><p>Results follow natural filename and page order.</p></div></div>
@@ -383,8 +385,9 @@ export default function App() {
               {files.length > 0 && <div className="selection-summary"><div className="selection-main"><div className="selection-icon"><ImageIcon size={17} /></div><div><b>{files.length} file{files.length === 1 ? '' : 's'} selected</b><span>{formatBytes(totalBytes)} total · originals remain local</span></div></div><button className="text-button muted" onClick={() => setFiles([])}>Clear selection</button></div>}
               {(overCount || overSize || tooLargeInputs) && <div className="validation-note"><AlertCircle size={15} />{tooLargeInputs ? `An image exceeds ${settings?.max_image_mb} MB or a PDF exceeds ${settings?.max_pdf_mb} MB.` : overCount ? `Limit is ${settings?.max_batch_files} files.` : `Batch size exceeds ${settings?.max_batch_mb} MB.`}</div>}
               <fieldset className="projects options" disabled={loading}>
-                {!!project?.p14 && <label>Batch / series ID (required)<input value={series} onChange={e => setSeries(e.target.value)} placeholder="e.g. 63448.IDX.016" /><small>Decides whether Mother Maiden Name, Header Language and Doctype may be keyed (allow-list: {(project.p14.restricted_batch_prefixes || []).join(', ')}).</small></label>}
+                {!!project?.p14 && <label>Batch / series ID (required)<input value={series} onChange={e => setSeries(e.target.value)} placeholder="e.g. 63448.IDX.016" /><small>Decides whether Mother Maiden Name and Doctype/Notes may be keyed (allow-list: {(project.p14.restricted_batch_prefixes || []).join(', ')}). Header Language is always keyed (fr for French).</small></label>}
                 {!!project?.p14 && <label className="confirm"><input type="checkbox" checked={clientException} onChange={e => setClientException(e.target.checked)} /> Client confirmed an exception for the batch-restricted fields.</label>}
+                {!!project?.p14 && <label className="confirm"><input type="checkbox" checked={doNotKeyException} onChange={e => setDoNotKeyException(e.target.checked)} /> Bypass the Appendix A DoNotKey filename-prefix exclusion for this batch (test only).</label>}
                 {!!project?.guide.conditional_fields.length && <label>Batch series<input value={series} onChange={e => setSeries(e.target.value)} placeholder="Enter the full batch identifier" /><small>Conditional fields apply to {project.guide.prefixes.join(', ')}</small></label>}
                 {!!project && !!Object.keys(project.guide.classification).length && <label>Expected document type<select value={typeHint} onChange={e => setTypeHint(e.target.value)}>
                   <option value="">Classify each image</option>

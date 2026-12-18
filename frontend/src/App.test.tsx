@@ -44,6 +44,33 @@ describe('single projects-first dashboard', () => {
   })
 })
 
+describe('built-in P14_042 format', () => {
+  it('prefills the series and bypass for the built-in format without guideline upload', async () => {
+    const builtInSettings = { ...emptySettings, api_key_configured: true, verified_models: ['nvidia:qwen/qwen4-35b-a3b'],
+      maximum: 32, enable_all_verified_models: true }
+    const entry = { name: 'P14_042', version: 3, project_id: 'p14', status: 'approved', built_in: true }
+    const profile = { ...entry, selected: '', choices: [], series_id: '63448', client_exception_confirmed: false, built_in: true,
+      p14: { project: 'P14_042', series: '63448', restricted_headers: ['Mother Maiden Name', 'Doctype'],
+        restricted_batch_prefixes: ['63448.IDX.016'], scope_counts: {}, canonical_count: 90 },
+      guide: { rules: [], warnings: [], placements: [], conditional_fields: [], definitions: {}, classification: {}, checkpoints: [], prefixes: [] },
+      reference: { name: 'excelformat.xlsx' }, guideline: { name: 'Guidelines.pdf' },
+      template: { sheets: [{ name: 'Sheet1', example_count: 0 }], columns: [] }, mappings: {} }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (input === '/api/settings') return Response.json(builtInSettings)
+      if (input === '/api/providers/configured') return Response.json({ names: ['nvidia'], priority: ['nvidia'] })
+      if (input === '/api/projects') return Response.json([entry])
+      if (input === '/api/projects/p14/3') return Response.json(profile)
+      if (input === '/api/batches') return Response.json([])
+      return Response.json({}, { status: 404 })
+    }))
+    render(<App />)
+    expect(await screen.findByText('Built-in format ready — no upload needed')).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: /Batch \/ series ID/ })).toHaveValue('63448')
+    expect(screen.getByRole('checkbox', { name: /Bypass the Appendix A/ })).toBeChecked()
+    expect(screen.queryByLabelText(/Guidelines · up to 3 documents/)).not.toBeInTheDocument()
+  })
+})
+
 describe('batch controls', () => {
   it('uses a single API prefix for cancellation, retry and resume', async () => {
     vi.mocked(localStorage.getItem).mockReturnValue('saved')

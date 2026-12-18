@@ -72,7 +72,8 @@ def test_mixed_image_and_standalone_consent():
 @pytest.mark.parametrize("text,filename,doctype", [
     ("Inventaire du registre", None, "Capture"),
     ("KODAK Gray Scale", None, "Capture"),
-    ("Colour calibration chart target", None, "Target"),
+    ("Colour calibration chart target", None, "Capture"),
+    ("INVENTAIRE des pièces produites - Certificat d'indigence", None, "Capture"),
     ("acte de jugement", None, "Miscellaneous"),
     ("Acte de divorce", None, "Miscellaneous"),
     ("", None, "UNKNOWN"),
@@ -83,6 +84,35 @@ def test_mixed_image_and_standalone_consent():
 ])
 def test_doctype_classification(text, filename, doctype):
     assert p14_042.classify_doctype(text, filename) == doctype
+
+
+def test_no_target_doctype_in_042():
+    assert "Target" not in p14_042.DOCTYPE_VALUES
+    assert "Target" not in p14_042.DOCTYPE_ACTIONS
+
+
+def test_french_words_convert_to_numeric_dates():
+    assert p14_042.french_number_to_int("trente et un") == 31
+    assert p14_042.french_number_to_int("mil huit cent soixante-six") == 1866
+    assert p14_042.french_number_to_int("soixante - dix - huit") == 78
+    assert p14_042.french_number_to_int("quatre-vingt-dix-huit") == 98
+    assert p14_042.french_number_to_int("septante-quatre") == 74
+    assert p14_042.french_number_to_int("nonante") == 90
+    assert p14_042.french_number_to_int("vingt-six") == 26
+    assert p14_042.normalize_day_value("trente et un") == ("31", [])
+    assert p14_042.normalize_day_value("le huit") == ("8", [])
+    assert p14_042.normalize_month_value("janvier") == ("janv", [])
+    assert p14_042.normalize_month_value("Février") == ("févr", [])
+    assert p14_042.normalize_month_value("7bre") == ("sept", [])
+    assert p14_042.normalize_month_value("Xbre") == ("déc", [])
+    assert p14_042.normalize_month_value("10") == ("10", [])
+    assert p14_042.normalize_year_value("mil huit cent soixante-six") == ("1866", [])
+    assert p14_042.normalize_year_value("huit cent septante quatre",
+                                        ["L'an mil huit cent septante quatre"]) == ("1874", [])
+    assert p14_042.evidence_contains_date("SelfBirthDay", "31", ["le trente et un janvier 1866"])
+    assert p14_042.evidence_contains_date("SelfBirthMonth", "02", ["le 4 février 1878"])
+    assert p14_042.evidence_contains_date("SelfBirthYear", "1866", ["mil huit cent soixante-six"])
+    assert not p14_042.evidence_contains_date("SelfBirthDay", "12", ["le trente et un janvier 1866"])
 
 
 def test_do_not_key_compares_complete_prefix_and_leading_zeros():
@@ -163,8 +193,10 @@ def test_date_components_and_republican_conversion_blocked():
     assert "republican_kept" in rep["flags"]
     no_hours = p14_042.parse_date_components("le 3 mai 1842 à 4 heures")
     assert (no_hours["day"], no_hours["month"], no_hours["year"]) == ("3", "mai", "1842")
-    assert "unknown_month" in no_hours["flags"]  # dictionary value not supplied: raw kept and flagged
+    assert "unknown_month" not in no_hours["flags"]
     assert p14_042.parse_date_components("3 mai 1842", {"mai": "05"})["month"] == "05"
+    assert p14_042.parse_date_components("trente et un janvier mil huit cent soixante-six") | {"flags": []} == {
+        "day": "31", "month": "janv", "year": "1866", "flags": []}
     partial = p14_042.parse_date_components("1842")
     assert (partial["day"], partial["month"], partial["year"]) == ("", "", "1842")
 
@@ -207,7 +239,8 @@ async def test_scope_restriction_and_review_reasons_enforced_in_code(tmp_path):
                   "MotherSurname": "Martin"}
         reasons = enforce_record(record, {**spec, "type_hint": ""})
         assert "MotherMaidenName:batch_restricted" in reasons
-        assert "HeaderLanguage:batch_restricted" in reasons
+        assert "HeaderLanguage:batch_restricted" not in reasons
+        assert record["HeaderLanguage"] == "fr"
         assert "Notes:batch_restricted" in reasons
         assert "SpouseGivenName:out_of_scope" in reasons
         assert record["MotherMaidenName"] is None and record["SpouseGivenName"] is None
@@ -265,3 +298,82 @@ def test_evidence_and_example_mask_rules():
     assert check_evidence("Ada", []) is None
     assert check_example_mask("XXX", ["XXX"], ["text XXX visible"]) is None
     assert check_example_mask("XXX", ["XXX"], ["no mask"]) == "example_mask_value"
+
+
+def test_reconcile_dates_from_fragmented_written_evidence_and_names():
+    spec = {"fields": [
+        {"field_id": "SelfBirthDay", "name": "SelfBirthDay"},
+        {"field_id": "SelfBirthMonth", "name": "SelfBirthMonth"},
+        {"field_id": "SelfBirthYear", "name": "SelfBirthYear"},
+        {"field_id": "SelfVitalDay", "name": "SelfVitalDay"},
+        {"field_id": "SelfVitalMonth", "name": "SelfVitalMonth"},
+        {"field_id": "SelfVitalYear", "name": "SelfVitalYear"},
+        {"field_id": "SpouseBirthDay", "name": "SpouseBirthDay"},
+        {"field_id": "SpouseBirthMonth", "name": "SpouseBirthMonth"},
+        {"field_id": "SpouseBirthYear", "name": "SpouseBirthYear"},
+    ]}
+    evidence = ["L'an mil huit cent soixante-dix-huit", "le trente du mois de juin",
+                "Délivré le 5 janvier 1901", "Baelen le vingt-trois Avril mil huit cent soixante-deux"]
+    record = {"SelfBirthDay": "30", "SelfBirthMonth": "06", "SelfBirthYear": "1868",
+              "SelfVitalDay": "5", "SelfVitalMonth": "01", "SelfVitalYear": "1901",
+              "SpouseBirthDay": "23", "SpouseBirthMonth": "04", "SpouseBirthYear": "1872"}
+    plan = p14_042._reconcile_record_dates(record, spec, evidence, None, False, set())
+    assert plan["SelfBirthYear"] == "1878"
+    assert plan["SelfBirthMonth"] == "juin"
+    assert plan["SelfVitalMonth"] == "janv"
+    assert plan["SpouseBirthMonth"] == "avr"
+    assert plan["SpouseBirthYear"] == "1862"
+    # Header language auto-detection for French evidence and explicit supported codes.
+    assert p14_042.detect_header_language("L'an mil huit cent ... Etat civil ...") == "fr"
+    assert p14_042.detect_header_language("Geburt Heirat Tod") == "de"
+    assert p14_042.detect_header_language("KODAK Gray Scale") == ""
+    # Surname-first comma split and evidence-backed given-name order.
+    name_spec = {"p14": {}, "fields": [
+        {"field_id": "DocType", "name": "DocType"},
+        {"field_id": "RecordType", "name": "RecordType"},
+        {"field_id": "SelfGivenName", "name": "SelfGivenName"},
+        {"field_id": "SelfSurname", "name": "SelfSurname"},
+        {"field_id": "SpouseNamePrefix", "name": "SpouseNamePrefix"},
+        {"field_id": "SpouseGivenName", "name": "SpouseGivenName"},
+        {"field_id": "SpouseSurname", "name": "SpouseSurname"},
+        {"field_id": "HeaderLanguage", "name": "HeaderLanguage"},
+    ]}
+    names = {"DocType": "Marriage", "RecordType": "Marriage",
+             "SelfGivenName": "Bauduin, Léon - Alphonse - Ghislain", "SelfSurname": None,
+             "SpouseNamePrefix": "Niem", "SpouseGivenName": "Adèle Marie Catherine", "SpouseSurname": "Niem",
+             "_evidence": ["L'an mil huit cent septante, le deux du mois de octobre, est né à Erquelinnes Bauduin, Léon - Alphonse - Ghislain",
+                           "Niem Marie Catherine Adèle"]}
+    p14_042.enforce_record(names, name_spec)
+    assert names["SelfSurname"] == "Bauduin" and names["SelfGivenName"] == "Léon - Alphonse - Ghislain"
+    assert names["SpouseGivenName"] == "Marie Catherine Adèle"
+    assert names["SpouseNamePrefix"] is None
+    assert names["HeaderLanguage"] == "fr"
+
+
+def test_relative_birth_day_hier_keeps_previous_day_and_registration_date():
+    spec = {"p14": {}, "fields": [
+        {"field_id": "SelfBirthDay", "name": "SelfBirthDay"},
+        {"field_id": "SelfBirthMonth", "name": "SelfBirthMonth"},
+        {"field_id": "SelfBirthYear", "name": "SelfBirthYear"},
+        {"field_id": "SelfVitalDay", "name": "SelfVitalDay"},
+        {"field_id": "SelfVitalMonth", "name": "SelfVitalMonth"},
+        {"field_id": "SelfVitalYear", "name": "SelfVitalYear"},
+    ]}
+    evidence = ["L'an 1878 le huit juillet à onze heures du matin est né hier à onze heures du matin Alfred Nicolay"]
+    assert p14_042.evidence_contains_date("SelfBirthDay", "7", evidence)
+    record = {"_evidence": evidence, "SelfBirthDay": "7", "SelfBirthMonth": "07", "SelfBirthYear": "1878",
+              "SelfVitalDay": "8", "SelfVitalMonth": "07", "SelfVitalYear": "1878"}
+    p14_042.enforce_record(record, spec)
+    assert record["SelfBirthDay"] == "7"
+    assert record["SelfBirthMonth"] == "juil"
+    assert record["SelfVitalDay"] == "8"
+    assert record["SelfVitalMonth"] == "juil"
+
+
+def test_given_name_order_uses_nearest_name_group_not_earlier_person():
+    evidence = ("Hennuy Oscar Elie Joseph, fils de Hennuy Henri Joseph et de Roger Joséphine. "
+                "Caluy Marie Sophie, fille de Gabriel Joseph et de Prulez, Zoé Joseph.")
+    plain = p14_042._plain_text(evidence)
+    assert p14_042._evidence_name_order(["Henri", "Joseph"], plain) == ["Henri", "Joseph"]
+    assert p14_042._evidence_name_order(["Zoé", "Joseph"], plain) == ["Zoé", "Joseph"]
+    assert p14_042._evidence_name_order(["Adèle", "Marie", "Catherine"], p14_042._plain_text("Niem Marie Catherine Adèle")) == ["Marie", "Catherine", "Adèle"]

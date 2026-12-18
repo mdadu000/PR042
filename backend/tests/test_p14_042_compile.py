@@ -23,7 +23,7 @@ async def test_compile_p14_fixture_has_92_columns_scopes_and_zero_provider_calls
         counts = project["p14"]["scope_counts"]
         assert counts == {"B": 40, "M": 81, "D": 53, "XM": 76, "XN": 76, "O": 1}
         assert set(project["p14"]["notes_codes"]) == {"ID", "N", "J", "A", "D", "O"}
-        assert project["p14"]["restricted_headers"] == ["Mother Maiden Name", "Header Language", "Doctype"]
+        assert project["p14"]["restricted_headers"] == ["Mother Maiden Name", "Doctype"]
         assert project["mappings"]["Mother Maiden Name"] == "Mother Maiden Name"
         assert project["mappings"]["Doctype"] == "Doctype"
         assert all(project["mappings"][c["key"]] for c in project["template"]["columns"])

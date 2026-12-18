@@ -52,9 +52,9 @@ async def test_p14_export_preserves_workbook_and_blanks_restricted_and_out_of_sc
         import asyncio
         await asyncio.wait_for(service.queue.join(), 30)
         status = await service.batch_status(batch_id)
-        # scan10 (Ada, Grace) is complete; scan2 (Édith) is unresolved because the model populated
-        # batch-restricted and out-of-scope fields. Both documents still export with blanks.
-        assert status["counts"]["complete"] == 1 and status["counts"]["unresolved"] == 1
+        # scan10 (Ada, Grace) and scan2 (Édith) are both complete: restricted/out-of-scope values are
+        # cleaned from the record with audit reasons, without discarding the otherwise valid row.
+        assert status["counts"]["complete"] == 2 and status["counts"]["unresolved"] == 0
 
         exported_bytes = await service.export_workbook(batch_id)
         exported = load_workbook(io.BytesIO(exported_bytes))
@@ -75,9 +75,10 @@ async def test_p14_export_preserves_workbook_and_blanks_restricted_and_out_of_sc
         assert [row[header_list.index("ImageName")] for row in rows] == ["scan2.png", "scan10.png", "scan10.png"]
         # Reading order within scan10 preserved (Ada then Grace).
         assert [rows[1][header_list.index("Given Name")], rows[2][header_list.index("Given Name")]] == ["Ada", "Grace"]
-        # Ineligible batch-restricted fields are blank everywhere.
+        # Batch-restricted fields are blank everywhere; Header Language is always keyed (fr for French).
         for row in rows:
-            for restricted in ("Mother Maiden Name", "Header Language", "Doctype"):
+            assert row[header_list.index("Header Language")] == "fr"
+            for restricted in ("Mother Maiden Name", "Doctype"):
                 assert blank_value(row[header_list.index(restricted)]), restricted
         # Out-of-scope Spouse Given Name is blank for the Birth record.
         assert blank_value(rows[0][header_list.index("Spouse Given Name")])
@@ -96,14 +97,10 @@ async def test_p14_export_preserves_workbook_and_blanks_restricted_and_out_of_sc
         partial = load_workbook(io.BytesIO(await service.export_workbook(batch_id, partial=True)))
         assert partial.sheetnames == ["Sheet1", "__meta"] or "Sheet1" in partial.sheetnames and "__meta" in partial.sheetnames
         meta = {row[0]: row[1] for row in partial["__meta"].values}
-        assert meta["partial"] is True and meta["rows"] == 2
+        assert meta["partial"] is True and meta["rows"] == 3
         assert [partial["Sheet1"].cell(1, c).value for c in range(1, 93)] == headers_from_fixture()
-        # Issues CSV carries the reason codes and raw model values; the workbook columns stay blank.
+        # No unverified rows remain, so the issues register has no unverified-row entries.
         issues = list(csv.DictReader(io.StringIO((await service.issue_csv(batch_id)).decode("utf-8-sig"))))
-        reasons = {row["Reason code"] for row in issues}
-        assert {"batch_restricted", "out_of_scope"} <= reasons
-        raw_cells = [row for row in issues if row["Raw model value"]]
-        assert any(row["Raw model value"] == "Martin" for row in raw_cells)
-        assert "Édith" in (await service.issue_csv(batch_id)).decode("utf-8-sig")
+        assert issues == []
     finally:
         await service.close()

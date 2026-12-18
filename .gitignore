@@ -23,6 +23,11 @@ storage/**
 
 !backend/tests/fixtures/synthetic_multilingual.png
 
+# Built-in P14_042 format files required on fresh installs
+!projects/P14_042/reference/excelformat.xlsx
+!projects/P14_042/guidelines/P14_042_Consolidated_Extraction_Guidelines.pdf
+!projects/P14_042/guidelines/Keywords.pdf
+
 # Local secrets, caches and generated build metadata
 .env.*
 !.env.example

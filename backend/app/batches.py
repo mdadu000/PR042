@@ -1132,8 +1132,11 @@ class BatchService:
                     prefix=str(raw_prefix).strip().casefold()
                     if not prefix: continue
                     if exclusion.get("match_mode")=="do_not_key":
-                        digits=re.match(r"^(\d+)(?:_|\.|$)", source_base)
-                        matched=bool(digits and (digits.group(1).lstrip("0") or "0")==(prefix.lstrip("0") or "0"))
+                        if (spec.get("p14") or {}).get("do_not_key_exception"):
+                            matched=False
+                        else:
+                            digits=re.match(r"^(\d+)(?:_|\.|$)", source_base)
+                            matched=bool(digits and (digits.group(1).lstrip("0") or "0")==(prefix.lstrip("0") or "0"))
                     elif exclusion.get("leading_zero_policy")=="strip" and prefix.isdigit():
                         digits=re.match(r"\d+", source_base)
                         matched=bool(digits and (digits.group().lstrip("0") or "0").startswith(prefix.lstrip("0") or "0"))
@@ -1382,11 +1385,23 @@ class BatchService:
                 raise ValueError("Image dimensions exceed configured safety limits.")
             im.load()
             # Re-encode pixels only. Never forward EXIF, filenames or embedded metadata.
-            pixels = ImageOps.exif_transpose(im).convert("RGB")
+            transposed = ImageOps.exif_transpose(im)
+            if transposed.mode in ("RGBA", "LA") or (transposed.mode == "P" and "transparency" in transposed.info):
+                rgba = transposed.convert("RGBA")
+                pixels = Image.new("RGB", rgba.size, (255, 255, 255))
+                pixels.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                pixels = transposed.convert("RGB")
             pixels.info.clear()
             out = io.BytesIO()
-            pixels.save(out, format="PNG", compress_level=4)
-        return out.getvalue(), "image/png"
+            if max(w, h) <= 128:
+                pixels.save(out, format="PNG", compress_level=1)
+                mime = "image/png"
+            else:
+                # Scanned pages compress and upload far faster as JPEG than as full-size PNG.
+                pixels.save(out, format="JPEG", quality=92, subsampling=0, optimize=False)
+                mime = "image/jpeg"
+        return out.getvalue(), mime
 
     async def _update_batch_status(self, batch_id: str):
         async with self._db() as db:
@@ -1696,7 +1711,9 @@ class BatchService:
                 adjacent=bool(pending and last_position+1==position and index==0 and not pending[0].get("_duplicate")
                               and not row.get("_duplicate") and not (continuation and pending[0].get(class_field)==continuation))
                 same_id=bool(key and pending and identifier is not None and str(identifier).strip() and pending[0].get(key)==identifier)
-                if adjacent and (same_id or (fragment and not key and not pending[0].get("_unresolved_reason"))):
+                prev_has_data=bool(pending) and any(value not in (None,"") for k,value in pending[0].items()
+                                                    if not k.startswith("_") and k!=class_field)
+                if adjacent and (same_id or (fragment and not key and prev_has_data and not pending[0].get("_unresolved_reason"))):
                     prev, flag, src, num=pending
                     names=[f["name"] for f in spec["fields"] if not fragment or f["name"]!=class_field]
                     if all(prev.get(k) is None or row.get(k) is None or prev[k]==row[k] for k in names):
@@ -1713,7 +1730,7 @@ class BatchService:
                     pending=(prev,True,src,num)
                     row["_unresolved_reason"]=prev["_unresolved_reason"]
                     unresolved=True
-                if fragment:
+                if fragment and not (adjacent and not prev_has_data):
                     row.setdefault("_unresolved_reason","Continuation has no unambiguous preceding record.")
                     unresolved=True
                 if pending:

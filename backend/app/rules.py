@@ -84,14 +84,19 @@ def _pad_width(fmt: Any) -> int | None:
 
 def _evidence_text(evidence: Any) -> str:
     if isinstance(evidence, list):
-        return " ".join(str(item) for item in evidence if item is not None).casefold()
-    if isinstance(evidence, str):
-        return evidence.casefold()
-    return ""
+        text = " ".join(str(item) for item in evidence if item is not None)
+    elif isinstance(evidence, str):
+        text = evidence
+    else:
+        return ""
+    return _fold(text)
 
 
 def _fold(value: str) -> str:
-    return re.sub(r"\s+", " ", value.strip()).casefold()
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(value).replace("\u2019", "'"))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", text.strip()).casefold()
 
 
 def check_type(kind: str, value: Any) -> str | None:
@@ -269,8 +274,12 @@ def enforce_record(record: dict[str, Any], spec: dict[str, Any]) -> list[str]:
         # Project-specific compiled rules run first (scope, batch restriction, subtype/event normalization).
         from . import p14_042
         p14_reasons = p14_042.enforce_record(record, spec)
+        nonblocking = {"batch_restricted", "out_of_scope", "non_data_record", "maiden_marker_missing"}
         for item in p14_reasons:
             reasons.append(item)
+            code = item.split(":", 1)[1] if ":" in item else item
+            if code in nonblocking:
+                continue
             existing = record.get("_unresolved_reason") or ""
             note = f"P14_042 rule: {item}."
             if note not in existing:
@@ -298,8 +307,19 @@ def enforce_record(record: dict[str, Any], spec: dict[str, Any]) -> list[str]:
         p14_codes = {"DocType", "RecordType", "HeaderLanguage", "Notes", "SelfGender", "SpouseGender",
                      "FatherIsDeceased", "MotherIsDeceased", "SpouseIsDeceased",
                      "FatherInLawIsDeceased", "MotherInLawIsDeceased"}
-        field_evidence = None if (spec.get("p14") and (field.get("field_id") or field["name"]) in p14_codes) else evidence
+        field_id = field.get("field_id") or field["name"]
+        p14_date = bool(spec.get("p14")) and field_id.endswith(("Day", "Month", "Year"))
+        field_evidence = None if field_id in p14_codes or p14_date else evidence
         normalized, reason = validate_value({**rule, "name": name}, value, field_evidence, shapes)
+        if not reason and p14_date and normalized is not None:
+            from . import p14_042
+            raw_value = (record.get("_raw_values") or {}).get(field_id)
+            if not p14_042.evidence_contains_date(field_id, normalized, evidence, raw_value):
+                reason = "not_in_evidence"
+        if reason == "not_in_evidence" and spec.get("p14") and value is not None and str(value).strip().isdigit():
+            from . import p14_042
+            if p14_042.evidence_contains_number(value, evidence):
+                normalized, reason = value, None
         if reason:
             record[name] = None
             if value is not None:

@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import re
+import shutil
 import uuid
 import zipfile
 from pathlib import Path
@@ -60,6 +61,7 @@ class Launch(BaseModel):
     document_type: str = Field(default="", max_length=120)
     series_id: str = Field(default="", max_length=160)
     client_exception_confirmed: bool = False
+    do_not_key_exception: bool = False
     quota_policy: Literal["failover", "pause", "wait"] | None = None
 
 
@@ -123,14 +125,102 @@ def _revision(versions):
     return hashlib.sha256(json.dumps(sorted(versions)).encode()).hexdigest()
 
 
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_PRESET = Path(__file__).resolve().parent / "presets" / "p14_042_profile.json"
+BUNDLED_DEFAULT = ROOT / "projects" / "P14_042"
+
+
+def is_default_profile(p) -> bool:
+    """True for the approved built-in P14_042 format that needs no guideline upload."""
+    return bool(p and p.get("status") == "approved" and p.get("name") == "P14_042"
+                and (p.get("p14") or {}).get("project") == "P14_042")
+
+
+def _materialize_original(service, kind: str, info: dict, bundled_subdir: str):
+    folder = service.settings.storage_dir / kind / "originals"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / f"{info['sha256']}-{info['name']}"
+    if dest.exists() and sha(dest) == info["sha256"]:
+        return dest
+    source = BUNDLED_DEFAULT / bundled_subdir / info["name"]
+    if not source.is_file() or sha(source) != info["sha256"]:
+        return None
+    tmp = folder / f".{uuid.uuid4()}.tmp"
+    shutil.copyfile(source, tmp)
+    tmp.replace(dest)
+    return dest
+
+
+async def ensure_default(service):
+    """Make the built-in P14_042 approved format available without an upload step."""
+    async with service._db() as db:
+        rows = await db.execute_fetchall(
+            "SELECT project_id,version,profile_json FROM project_versions ORDER BY rowid DESC")
+    parsed = []
+    for row in rows:
+        try:
+            candidate = json.loads(row["profile_json"])
+        except (TypeError, ValueError):
+            continue
+        parsed.append(candidate)
+    existing = next((p for p in parsed if is_default_profile(p)), None)
+    if existing:
+        return existing
+    if not DEFAULT_PRESET.is_file():
+        return None
+    preset = json.loads(DEFAULT_PRESET.read_text(encoding="utf-8"))
+    reference = _materialize_original(service, "references", preset["reference"], "reference")
+    if reference is None:
+        return None
+    for guide in preset.get("guidelines") or [preset["guideline"]]:
+        _materialize_original(service, "guidelines", guide, "guidelines")
+    same_project = [p for p in parsed if p.get("name") == preset.get("name")
+                    and (p.get("p14") or {}).get("project") == "P14_042"]
+    pid = same_project[0]["project_id"] if same_project else preset["project_id"]
+    versions = [int(p.get("version") or 0) for p in parsed if p.get("project_id") == pid]
+    async with service._db() as db:
+        history = await db.execute_fetchall("SELECT last_deleted FROM project_version_history WHERE project_id=?", (pid,))
+    last_deleted = int(history[0][0]) if history else 0
+    preset["project_id"] = pid
+    preset["version"] = max([*versions, last_deleted, 0]) + 1
+    preset["status"] = "approved"
+    preset["reviewed"] = True
+    preset.setdefault("do_not_key_exception", False)
+    spec = extraction_spec(preset)
+    try:
+        digest = preset.get("digest") or preset.get("guide", {}).get("digest") or "unknown"
+        folder = service.settings.storage_dir / "projects" / VERSION / digest
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "validators.json").write_text(
+            json.dumps(build_rule_table(spec), ensure_ascii=False, sort_keys=True, indent=1), encoding="utf-8")
+        (folder / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, sort_keys=True, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    async with service._db() as db:
+        await db.execute(
+            "INSERT INTO project_versions(project_id,version,name,status,fingerprint,profile_json) VALUES(?,?,?,?,?,?)",
+            (pid, preset["version"], preset["name"], "approved", preset["fingerprint"],
+             json.dumps(preset, ensure_ascii=False)))
+        await db.commit()
+    return preset
+
+
 async def profiles(service):
     async with service._db() as db:
-        rows = await db.execute_fetchall("SELECT project_id,version,name,status,created_at FROM project_versions ORDER BY rowid DESC")
+        rows = await db.execute_fetchall("SELECT project_id,version,name,status,created_at,profile_json FROM project_versions ORDER BY rowid DESC")
     groups = {}
+    entries = []
     for row in rows:
         groups.setdefault(row["project_id"], []).append((row["version"], row["status"]))
+        try:
+            built_in = is_default_profile(json.loads(row["profile_json"]))
+        except (TypeError, ValueError):
+            built_in = False
+        entries.append({"project_id": row["project_id"], "version": row["version"], "name": row["name"],
+                        "status": row["status"], "created_at": row["created_at"], "built_in": built_in})
     revisions = {pid: _revision(versions) for pid, versions in groups.items()}
-    return [{**dict(row), "revision": revisions[row["project_id"]]} for row in rows]
+    entries.sort(key=lambda item: not item["built_in"])
+    return [{**entry, "revision": revisions[entry["project_id"]]} for entry in entries]
 
 
 async def delete_project(service, pid, version=None, expected=None):
@@ -283,6 +373,7 @@ async def prepare(service, name, guide_file=None, ref_file=None, selected="", pi
     return await save(service, {**p,"template":template,"guide":guide_data,"mappings":maps,
                        "p14": p14, "series_id": old.get("series_id", "") if isinstance(old, dict) else "",
                        "client_exception_confirmed": bool(old.get("client_exception_confirmed")) if isinstance(old, dict) else False,
+                       "do_not_key_exception": bool(old.get("do_not_key_exception")) if isinstance(old, dict) else False,
                        "digest":digest, "interpretation":"compiled", "status":"review"}, base)
 
 
@@ -350,7 +441,8 @@ def extraction_spec(p):
             "p14": ({**p14_config,
                      "series_id": p.get("series_id", ""),
                      "batch_restricted_eligible": p14_042.is_batch_restricted_eligible(p.get("series_id", "")),
-                     "client_exception_confirmed": bool(p.get("client_exception_confirmed"))}
+                     "client_exception_confirmed": bool(p.get("client_exception_confirmed")),
+                     "do_not_key_exception": bool(p.get("do_not_key_exception"))}
                     if p14_config else None)}
 
 
@@ -361,7 +453,7 @@ async def approve(service, pid, payload):
     draft = p["status"]=="review"
     p.update(payload.model_dump(exclude={"version"}))
     if p.get("p14") and not str(p.get("series_id") or "").strip():
-        raise ValueError("Enter the batch/series ID before approval. It decides whether Mother Maiden Name, Header Language and Doctype may be keyed.")
+        raise ValueError("Enter the batch/series ID before approval. It decides whether Mother Maiden Name and Doctype/Notes may be keyed.")
     spec = extraction_spec(p)
     p["status"] = "approved"
     # Guidelines-as-code: write the deterministic rule table next to the cached spec.
@@ -406,14 +498,15 @@ async def launch(service, pid, payload):
     if p14_config:
         series_id = (payload.series_id or "").strip() or str(p.get("series_id") or "").strip()
         if not series_id:
-            raise ValueError("Enter the batch/series ID. It decides whether Mother Maiden Name, Header Language and Doctype may be keyed.")
+            raise ValueError("Enter the batch/series ID. It decides whether Mother Maiden Name and Doctype/Notes may be keyed.")
     if p["guide"]["conditional_fields"] and not (payload.series.strip() or series_id):
         raise ValueError("Enter the batch series to evaluate conditional fields.")
     spec = extraction_spec(p)
     if p14_config:
         spec["p14"] = {**p14_config, "series_id": series_id,
                        "batch_restricted_eligible": p14_042.is_batch_restricted_eligible(series_id),
-                       "client_exception_confirmed": bool(payload.client_exception_confirmed or p.get("client_exception_confirmed"))}
+                       "client_exception_confirmed": bool(payload.client_exception_confirmed or p.get("client_exception_confirmed")),
+                       "do_not_key_exception": bool(payload.do_not_key_exception or p.get("do_not_key_exception"))}
         spec["series_id"] = series_id
     if payload.document_type and payload.document_type not in spec["classes"]:
         raise ValueError("Unknown document type.")
@@ -524,7 +617,34 @@ def validate_evidence(row, spec):
     """Keep issues out of the client columns and never guess a correction."""
     reasons = enforce_record(row, spec)
     issues = []
-    uncertain = set(row.get("_uncertain", []))
+    p14_config = spec.get("p14") or {}
+    restricted_eligible = bool(p14_config.get("batch_restricted_eligible")) or bool(p14_config.get("client_exception_confirmed"))
+    restricted_ids = {"MotherMaidenName", "Notes"}
+    field_lookup = {}
+    for field in spec["fields"]:
+        field_lookup[field["name"]] = field
+        field_lookup[field.get("field_id") or field["name"]] = field
+    uncertain = set()
+    uncertain_notes = []
+    for item in row.get("_uncertain", []) or []:
+        text = str(item).strip()
+        if not text:
+            continue
+        field = field_lookup.get(text)
+        if field is None:
+            wanted = re.sub(r"[^a-z0-9]", "", text.casefold())
+            field = next((candidate for key, candidate in field_lookup.items()
+                          if re.sub(r"[^a-z0-9]", "", key.casefold()) == wanted), None)
+        if field is None:
+            uncertain_notes.append(text)
+            continue
+        field_id = field.get("field_id") or field["name"]
+        if spec.get("p14") and field_id in restricted_ids and not restricted_eligible:
+            continue
+        uncertain.add(field["name"])
+        row[field["name"]] = None
+    if uncertain_notes:
+        row.setdefault("_review_metadata", {})["uncertain_notes"] = uncertain_notes
     kind = row.get(spec["class_field"])
     if spec["class_field"] and spec["classes"] and kind not in spec["classes"]:
         issues.append("Missing or unrecognized document classification.")
@@ -533,8 +653,6 @@ def validate_evidence(row, spec):
     for f in spec["fields"]:
         key = f["name"]
         value = row.get(key)
-        if key in uncertain:
-            row[key] = None
         if not isinstance(value,str):
             continue
         if value.isdecimal() and len(value)<=4:

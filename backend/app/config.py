@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     enable_all_verified_models: bool = True
     max_approved_models: int = Field(default=32, ge=1, le=256)
     target_quota_utilization: float = Field(default=.9, gt=0, le=1)
-    initial_concurrency: int = Field(default=6, ge=1, le=64)
+    initial_concurrency: int = Field(default=12, ge=1, le=64)
     max_concurrency: int = Field(default=16, ge=1, le=64)
     requests_per_minute: PositiveInt = 20
     free_tier_only: bool = True
@@ -89,7 +89,7 @@ class Settings(BaseSettings):
     max_pdf_mb: int = Field(default=250, ge=1, le=2048)
     max_batch_files: int = Field(default=2000, ge=1, le=10000)
     max_batch_mb: int = Field(default=20480, ge=1, le=102400)
-    concurrent_uploads: int = Field(default=3, ge=1, le=10)
+    concurrent_uploads: int = Field(default=6, ge=1, le=10)
     min_free_disk_gb: int = Field(default=10, ge=1, le=1000)
     max_guideline_uncompressed_mb: int = Field(default=4096, ge=100, le=16384)
     max_guideline_xml_mb: int = Field(default=512, ge=10, le=4096)
@@ -99,7 +99,7 @@ class Settings(BaseSettings):
     max_guideline_visual_placements: int = Field(default=2000, ge=1, le=20000)
     max_guideline_image_mb: int = Field(default=20, ge=1, le=100)
     max_guideline_image_total_mb: int = Field(default=500, ge=1, le=2000)
-    max_concurrent_image_decoding: int = Field(default=2, ge=1, le=8)
+    max_concurrent_image_decoding: int = Field(default=4, ge=1, le=8)
     guideline_vision_concurrency: int = Field(default=3, ge=1, le=10)
     worker_concurrency: int = Field(default=16, ge=1, le=64)
     image_max_dimension: int = 10000

@@ -57,10 +57,11 @@ async def test_p14_failover_at_record_80_keeps_all_100_records_and_marks_partial
         assert len(rows) == 100
         assert [row[header_list.index("ImageName")] for row in rows] == [f"scan{n:03d}.png" for n in range(1, 101)]
         assert [row[header_list.index("Entry Number")] for row in rows] == [f"{n:04d}" for n in range(1, 101)]
-        # Restricted Header Language/Doctype and Mother Maiden Name blank for eligible batch unless provided.
+        # Header Language is keyed (fr from the French evidence); restricted Mother Maiden Name/Doctype stay blank.
         for row in rows:
-            assert row[header_list.index("Header Language")] is None
+            assert row[header_list.index("Header Language")] == "fr"
             assert row[header_list.index("Mother Maiden Name")] is None
+            assert row[header_list.index("Doctype")] is None
         partial = load_workbook(io.BytesIO(await service.export_workbook(batch_id, partial=True)))
         assert "Sheet1" in partial.sheetnames and "__meta" in partial.sheetnames
         meta = {row[0]: row[1] for row in partial["__meta"].values}

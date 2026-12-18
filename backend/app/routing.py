@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import random
+import re
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -10,6 +11,24 @@ from dataclasses import dataclass
 from .capacity import Capacity, Controller, account
 from .provider import ProviderError, single_attempt
 from .schemas import UnexpectedField
+
+
+def _comparable(value):
+    if isinstance(value, str):
+        import unicodedata
+        text = unicodedata.normalize("NFKD", value.replace("\u2019", "'"))
+        text = "".join(ch for ch in text if not unicodedata.combining(ch))
+        return re.sub(r"[^a-z0-9]+", "", text.casefold())
+    return value
+
+
+def _values_differ(left, right) -> bool:
+    left_key, right_key = _comparable(left), _comparable(right)
+    if left_key in (None, "") and right_key in (None, ""):
+        return False
+    if isinstance(left, str) or isinstance(right, str):
+        return left_key != right_key
+    return left != right
 
 
 class BudgetReached(ProviderError):
@@ -382,8 +401,9 @@ async def routed(service, doc, image, mime, spec, validate, fields, options=None
             if records is not None and readable and readable[1] is not None:
                 original = readable[1]
                 if len(original)!=len(records) or any(
-                    value is not None and other.get(k) != value
-                    for row,other in zip(original,records) for k,value in row.items() if not k.startswith("_")):
+                    value is not None and _values_differ(value, other.get(k))
+                    for row,other in zip(original,records)
+                    for k,value in row.items() if not k.startswith("_")):
                     for row in original:
                         row["_unresolved_reason"]="Providers disagree. Verify against the image."
                     return readable
