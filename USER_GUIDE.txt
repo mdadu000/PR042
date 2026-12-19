@@ -1,0 +1,325 @@
+=====================================================================
+HISTORICAL DOCUMENT AI LITE - USER GUIDE
+=====================================================================
+
+WHAT THIS APPLICATION DOES
+--------------------------
+This application extracts historical civil-registration scans into an
+Excel workbook.
+
+For P14_042 / Series 63448 it uses a built-in approved format:
+- No guideline upload is required.
+- The output has 92 columns matching excelformat.xlsx.
+- French dates, month abbreviations, names, Header Language and the
+  Appendix A DoNotKey bypass are applied automatically.
+- It supports batches of 100 images and larger (up to 2,000 files).
+- It uses three configured providers: NVIDIA, Gemini and Groq.
+
+IMPORTANT: AI extraction can still make mistakes. Always review names,
+dates and the Issues CSV before delivering or using the final Excel.
+
+
+1. WHAT YOU NEED BEFORE STARTING
+--------------------------------
+Use a Windows 10 or 11 computer with:
+- At least 10 GB of free disk space.
+- A working internet connection.
+- Python 3.12 installed.
+- Node.js version 20 or newer installed.
+- Three API keys: NVIDIA, Gemini and Groq.
+- The complete application folder (do not copy only part of it).
+
+You do NOT need to upload guideline PDFs in the application.
+
+
+2. INSTALL PYTHON 3.12
+----------------------
+1. Open https://www.python.org/downloads/ and download Python 3.12.
+2. Run the installer.
+3. On the first screen, check the box:
+   "Add python.exe to PATH"
+4. Click Install Now and wait for it to finish.
+5. Close and reopen PowerShell, then type:
+
+   py -3.12 --version
+
+You should see a version number such as Python 3.12.x.
+
+
+3. INSTALL NODE.JS
+------------------
+1. Open https://nodejs.org/ and download the LTS version (20 or newer).
+2. Run the installer and accept the default options.
+3. Close and reopen PowerShell, then type:
+
+   node --version
+
+You should see a version number such as v20.x.x or v22.x.x.
+
+
+4. PLACE THE APPLICATION FOLDER ON THE COMPUTER
+-----------------------------------------------
+Copy the complete project folder to a simple local path, for example:
+
+   C:\PR042
+
+The folder must contain at least these items:
+- start.ps1
+- stop.ps1
+- backend
+- frontend
+- projects\P14_042
+- backend\app\presets\p14_042_profile.json
+
+Do not delete projects\P14_042. It contains the bundled workbook and
+guidelines used automatically by the built-in format.
+
+Do not copy the old storage folder if you want a clean installation.
+The application creates a new storage folder automatically.
+
+
+5. ADD YOUR API KEYS TO THE .ENV FILE
+-------------------------------------
+Each computer needs its own .env file. Never share this file or send
+your API keys by email, chat or GitHub.
+
+1. Open PowerShell in the application folder:
+   - Open File Explorer and go to C:\PR042.
+   - Click the address bar, type powershell, and press Enter.
+
+2. Create the .env file from the example if it does not exist:
+
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+
+3. Open the file in Notepad:
+
+   notepad .env
+
+4. Find these three lines and paste your keys after the equals sign:
+
+   NVIDIA_API_KEY=your_nvidia_key_here
+   GEMINI_API_KEY=your_gemini_key_here
+   GROQ_API_KEY=your_groq_key_here
+
+   Keep these lines enabled:
+   ENABLE_NVIDIA=true
+   GEMINI_ENABLED=true
+   GROQ_ENABLED=true
+
+   Do not add spaces around the equals sign. Do not use quotation marks.
+
+5. Save the file and close Notepad.
+
+If you have keys for only one or two providers, leave the other key
+values blank. The application uses only providers that have a key.
+
+NOTE: The provided .env.example already contains fast defaults and local
+quota limits for a three-provider setup. If your provider account has a
+lower limit, change QUOTA_LIMITS after checking your provider account.
+
+
+6. START THE APPLICATION
+------------------------
+1. In PowerShell, go to the project folder:
+
+   cd C:\PR042
+
+2. Run:
+
+   powershell -ExecutionPolicy Bypass -File .\start.ps1
+
+The first start downloads and installs dependencies and may take several
+minutes. You need internet access for this first start.
+
+Wait until PowerShell prints the dashboard address, for example:
+
+   Dashboard: http://127.0.0.1:5173
+
+3. Open that address in your web browser (Chrome, Edge or Firefox).
+
+If 5173 is busy, the application may print 5174 instead. Use the exact
+address printed by the script.
+
+Do not close the PowerShell window while the application is running.
+The backend and frontend run in the background after starting.
+
+
+7. EXTRACT A BATCH
+------------------
+A. CHECK THE BUILT-IN PROJECT
+1. The Project panel should automatically show P14_042 as the selected
+   project.
+2. You should see the green message:
+   "Built-in format ready - no upload needed"
+3. Do NOT upload guidelines. Do NOT click "New project".
+4. The series should show 63448 and the Appendix A DoNotKey option
+   should already be enabled.
+5. Confirm the display shows 92 columns matching excelformat.xlsx.
+
+If the built-in project is not visible, refresh the browser once. If it
+is still missing, check that backend\app\presets\p14_042_profile.json
+and projects\P14_042 exist.
+
+B. ADD IMAGES
+1. Click Browse files, Choose folder, or drag and drop the scanned
+   images into the upload area.
+2. You can upload around 100 images in one batch.
+3. Wait until all uploads finish.
+
+C. CONFIRM THE BATCH OPTIONS
+1. Confirm permission to send the scans to the configured cloud
+   providers.
+2. Confirm that free usage is available on the selected accounts.
+3. Keep "Bypass the Appendix A" enabled for the built-in format.
+4. Set a request budget large enough for the batch. The default is 10,
+   which is too small for 100 images. Use about 250 requests for a
+   100-image batch, or more if you expect retries.
+5. Open "Approved vision models". Keep the verified vision models
+   selected. If models are not listed, test them once only after
+   confirming you have free usage on the accounts.
+
+D. START EXTRACTION
+1. Click "Start extraction".
+2. Keep the computer on and connected to the internet while processing.
+3. Watch the progress panel. You may see statuses such as queued,
+   processing, completed, failed or paused.
+4. If the app pauses because of a provider quota or rate limit, it may
+   fail over to another configured provider or resume automatically.
+5. If the batch pauses because the request budget is exhausted,
+   increase the budget, reconfirm permission and resume.
+6. Do not run a second backend on the same computer.
+
+E. DOWNLOAD THE RESULT
+When the batch finishes (or while some images are still pending):
+1. Click "Draft Excel" and save the file from your browser.
+   Draft Excel includes EVERY uploaded image, even unresolved or pending ones.
+   If an image is unresolved or unfinished, its image number (ImageName cell)
+   is highlighted in yellow, and any data already extracted is kept in that row.
+2. Click "Issues CSV" and review any flagged pages or fields.
+3. The server also saves copies under:
+   storage\exports
+   An example file name is:
+   P14_042_63448_workbook_98pages.xlsx
+4. Open the Excel file and check the rows before delivering it.
+
+There is no separate "Completed Excel" button; use "Draft Excel" for the
+latest workbook at any stage and check the yellow highlighted image numbers.
+
+Expected Excel layout:
+- Sheet matching the reference workbook format.
+- 92 columns in workbook order.
+- One row per extracted record (plus highlighted rows for unresolved images
+  that have no extracted record yet, so no image is missing).
+- Yellow highlight only on the ImageName cell of unresolved/unfinished rows.
+- Header Language is "fr" for French records.
+- Birth months are French abbreviations such as janv, fevr, mars, avr,
+  mai, juin, juil, aout, sept, oct, nov, dec.
+- Day and year are numeric, converted from written French dates.
+- Batch-restricted fields stay blank unless the series allows them or
+  the client exception is confirmed.
+
+
+8. STOP THE APPLICATION
+-----------------------
+When you are finished:
+1. Wait for any running batch to finish or pause it first.
+2. Run in PowerShell from C:\PR042:
+
+   powershell -ExecutionPolicy Bypass -File .\stop.ps1
+
+3. You can close the browser and PowerShell windows.
+
+To start again later, repeat Step 6. Your saved settings and history
+remain in the storage folder.
+
+
+9. RESTART AFTER CHANGING .ENV
+------------------------------
+API keys and performance settings are read only at backend startup.
+After editing .env:
+1. Run stop.ps1.
+2. Run start.ps1 again.
+3. Refresh the browser.
+
+
+10. COMMON PROBLEMS AND FIXES
+-----------------------------
+Problem: "running scripts is disabled on this system"
+Fix: Use the full command with ExecutionPolicy Bypass:
+     powershell -ExecutionPolicy Bypass -File .\start.ps1
+
+Problem: Python is not recognized
+Fix: Install Python 3.12 and check "Add python.exe to PATH", then
+     close and reopen PowerShell.
+
+Problem: Node.js is not recognized
+Fix: Install Node.js 20 or newer, then close and reopen PowerShell.
+
+Problem: The dashboard does not open
+Fix: Check that the PowerShell window is still running and that it
+     printed the dashboard address. Try the printed port 5173 or 5174.
+     Run stop.ps1, then start.ps1 again.
+
+Problem: "No free local API port" or "Ports are already in use"
+Fix: Another copy of the app may be running. Run stop.ps1, then start
+     start.ps1 again.
+
+Problem: API key not recognized or provider missing
+Fix: Make sure .env is in the same folder as start.ps1, with the key on
+     the correct line and no quotes or spaces around "=". Run stop.ps1
+     and start.ps1 again.
+
+Problem: Batch pauses on quota or rate limit
+Fix: Use all three provider keys and check your provider account limits.
+     Do not increase QUOTA_LIMITS beyond what your accounts allow.
+     Wait for the reset window or failover to another provider.
+
+Problem: Batch pauses because the request budget is exhausted
+Fix: Increase the maximum request budget, reconfirm permission and
+     resume the batch. The initial budget of 10 is only for tests.
+
+Problem: Series allow-list warning appears
+Fix: Keep the built-in series 63448 unless the client gave you a
+     different approved series. Do not change restricted-field options
+     without checking the P14_042 rules.
+
+Problem: Some pages are blank or missing in the workbook
+Fix: Check the Issues CSV and the page status list. Some pages are
+     capture, continuation or blank pages and correctly produce fewer
+     data rows. Retry failed pages if needed.
+
+Problem: Application update or repair is needed
+Fix: Do not delete the storage folder if you need old batches and
+     completed Excel exports. Keep .env private when copying the app.
+
+
+11. DATA SAFETY AND ACCURACY
+----------------------------
+- Never commit or upload .env to GitHub or share API keys.
+- Do not send confidential or sensitive documents to provider
+  endpoints unless your provider terms and client permission allow it.
+- The application uses the approved built-in rules, but AI output must
+  be reviewed for spelling, names, dates and classification.
+- Review the Issues CSV every time; it shows conflicts and fields that
+  need attention.
+- Keep storage\exports copies of completed workbooks. Browser downloads
+  can be cleared by the browser.
+- The built-in project is stored locally in the project folder and is
+  recreated automatically on a fresh installation.
+
+
+12. QUICK COMMAND SUMMARY
+-------------------------
+Open PowerShell in the project folder and run:
+
+cd C:\PR042
+
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
+
+powershell -ExecutionPolicy Bypass -File .\start.ps1
+# Open the printed address in your browser, usually:
+# http://127.0.0.1:5173
+
+# When finished:
+powershell -ExecutionPolicy Bypass -File .\stop.ps1

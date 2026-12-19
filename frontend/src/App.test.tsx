@@ -101,7 +101,9 @@ describe('batch controls', () => {
     await screen.findByRole('button', { name: 'Cancel queued work' })
     fireEvent.click(screen.getByRole('button', { name: 'Retry unsuccessful files' }))
     await waitFor(() => expect(posts).toEqual([base + '/cancel', base + '/resume', base + '/retry']))
-    expect(screen.getByRole('button', { name: 'Completed Excel' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Draft Excel' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Completed Excel' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Partial Excel' })).not.toBeInTheDocument()
   })
 
   it('shows the quota modal and persistent banner for a paused quota batch, and resumes with acknowledgement', async () => {

@@ -174,8 +174,9 @@ async def test_only_partial_download_allowed_while_queued(tmp_path,monkeypatch):
             await main.download_batch_workbook(batch,partial=False)
         assert error.value.status_code==409
         result=await main.download_batch_workbook(batch,partial=True)
-        assert "partial" in result.headers["content-disposition"]
+        assert "draft" in result.headers["content-disposition"]
         data=b"".join([part async for part in result.body_iterator])
-        assert list(load_workbook(io.BytesIO(data)).active.values)==[("id","Source filename","Page","AI status")]
+        rows=list(load_workbook(io.BytesIO(data)).active.values)
+        assert rows[0]==("id","Source filename","Page","AI status") and len(rows)==2
     finally:
         await service.close()

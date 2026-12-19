@@ -126,13 +126,31 @@ async def test_hundred_images_limit_at_eighty_keeps_work_safe(tmp_path, policy):
         if policy == "pause":
             assert status["status"] == "paused_quota"
             assert status["paused_reason"]
-            # Partial export contains 80 rows and is marked as partial.
+            # Draft export contains every uploaded image; unfinished image numbers are highlighted.
             data = await service.export_workbook(batch_id, partial=True)
             wb = load_workbook(io.BytesIO(data))
             assert "__meta" in wb.sheetnames
             meta = {row[0]: row[1] for row in wb["__meta"].values}
-            assert meta["partial"] is True
-            assert len(list(wb["Sheet"].values)) - 1 == 80
+            assert meta["partial"] is True and meta["rows"] == 100
+            sheet = wb["Sheet"]
+            headers = [cell.value for cell in sheet[1]]
+            values = list(sheet.iter_rows(min_row=2, values_only=True))
+            assert len(values) == 100
+            image_col = headers.index("ImageName") + 1
+            assert [row[headers.index("ImageName")] for row in values] == [f"scan{n}.png" for n in range(1, 101)]
+            highlighted = []
+            for offset, row in enumerate(values, 2):
+                name = row[headers.index("ImageName")]
+                if sheet.cell(offset, image_col).fill.fill_type == "solid":
+                    highlighted.append(name)
+                n = int(name.removeprefix("scan").removesuffix(".png"))
+                if name in highlighted:
+                    assert row[headers.index("id")] is None and row[headers.index("name")] is None
+                else:
+                    assert row[headers.index("id")] == f"{n:03}" and row[headers.index("name")] == "Ada"
+            assert len(highlighted) == 20
+            complete_names = {row[headers.index("ImageName")] for row in values} - set(highlighted)
+            assert len(complete_names) == 80
             # Resume after the limit resets: exactly the remaining 20 images are processed.
             provider.limit = 1000
             async with service._db() as db:

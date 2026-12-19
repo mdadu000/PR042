@@ -393,9 +393,9 @@ async def download_batch_workbook(batch_id: str, include_issues: bool = True, pa
         status = await batch_service.batch_status(batch_id)
         incomplete = status["status"] != "complete" or not status["total"]
         if partial is False and incomplete:
-            raise HTTPException(409, "The batch is incomplete. Download partial Excel or resolve the remaining pages.")
+            raise HTTPException(409, "The batch is incomplete. Download the Draft Excel or resolve the remaining pages.")
         mark_partial = bool(partial) or incomplete
-        filename = "historical-document-" + ("partial-" if mark_partial else "") + "results-unverified.xlsx"
+        filename = "historical-document-" + ("draft-" if mark_partial else "") + "results-unverified.xlsx"
         data = await batch_service.export_workbook(batch_id, include_issues, partial=mark_partial)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None

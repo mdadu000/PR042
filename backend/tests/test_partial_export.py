@@ -1,4 +1,4 @@
-"""Partial export keeps the template and contains completed rows only; Issues CSV lists cells."""
+"""Draft export keeps the template, includes every image, preserves extracted values and highlights unresolved image names."""
 import asyncio
 import csv
 import io
@@ -35,7 +35,7 @@ class FakeProvider:
 
 
 
-async def test_partial_export_is_marked_and_issues_csv_lists_unresolved_cells(tmp_path):
+async def test_draft_export_is_marked_includes_unresolved_rows_and_highlights_image_number(tmp_path):
     provider = FakeProvider(
         reply({"ID": "001", "Name": "Ada"}),
         reply({"ID": "7", "Name": "Grace"}),  # violates zero-pad width 3
@@ -47,8 +47,8 @@ async def test_partial_export_is_marked_and_issues_csv_lists_unresolved_cells(tm
     try:
         wb = Workbook()
         wb.active.title = "Data"
-        wb.active.append(["ID", "Name"])
-        wb.active.append(["007", "Example"])
+        wb.active.append(["ID", "Name", "ImageName"])
+        wb.active.append(["007", "Example", "example.png"])
         wb.active["A2"].number_format = "000"
         buf = io.BytesIO(); wb.save(buf)
         guide = {"fields": [{"name": "id", "type": "string", "zero_pad_width": 3, "required": True},
@@ -57,7 +57,7 @@ async def test_partial_export_is_marked_and_issues_csv_lists_unresolved_cells(tm
             service, "Partial",
             UploadFile(io.BytesIO(json.dumps(guide).encode()), filename="g.json"),
             UploadFile(io.BytesIO(buf.getvalue()), filename="ref.xlsx"))
-        mappings = {c["key"]: {"ID": "id", "Name": "name"}[c["header"]]
+        mappings = {c["key"]: {"ID": "id", "Name": "name", "ImageName": "@filename"}[c["header"]]
                     for c in project["template"]["columns"]}
         await projects.approve(service, project["project_id"],
                                projects.Approval(version=project["version"], reviewed=True, mappings=mappings))
@@ -76,16 +76,21 @@ async def test_partial_export_is_marked_and_issues_csv_lists_unresolved_cells(tm
         exported = load_workbook(io.BytesIO(partial))
         assert "Data" in exported.sheetnames and "__meta" in exported.sheetnames
         meta = {row[0]: row[1] for row in exported["__meta"].values}
-        assert meta["partial"] is True and meta["rows"] == 1
+        assert meta["partial"] is True and meta["rows"] == 2
         rows = list(exported["Data"].values)
-        assert rows[0] == ("ID", "Name")
-        assert rows[1] == ("001", "Ada")
-        assert len(rows) == 2  # only the completed record; the unresolved row is excluded
+        assert rows[0] == ("ID", "Name", "ImageName")
+        assert rows[1] == ("001", "Ada", "scan1.png")
+        assert len(rows) == 3  # every uploaded image is present, including unresolved pages
+        assert rows[2][0] is None and rows[2][1] == "Grace" and rows[2][2] == "scan2.png"
         assert exported["Data"]["A2"].number_format == "000"
-        # Non-partial export still keeps both records for review, but never raw debug values in columns.
+        assert exported["Data"]["C3"].fill.fill_type == "solid"
+        assert exported["Data"]["C3"].fill.fgColor.rgb[-6:] == "FFFF00"
+        assert exported["Data"]["C2"].fill.fill_type != "solid"
+        # Full export still keeps both records without raw debug values in columns.
         full = load_workbook(io.BytesIO(await service.export_workbook(batch_id)))
         assert len(list(full["Data"].values)) == 3
         assert full["Data"]["A3"].value is None
+        assert full["Data"]["B3"].value == "Grace"
         assert full["Data"]["A3"].number_format == "000"
         assert "_raw_values" not in str(list(full["Data"].values))
 

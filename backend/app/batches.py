@@ -1674,34 +1674,46 @@ class BatchService:
         for item in ids: self.queue.put_nowait(item)
         return {"queued":len(ids)}
 
-    async def _record_rows(self, db, batch_id, spec):
+    async def _record_rows(self, db, batch_id, spec, include_missing: bool=False):
         """Apply an approved boundary rule without changing the per-page evidence."""
         key=spec.get("adjacent_record_key")
         pending=None
         last_position=None
-        documents = await db.execute_fetchall("SELECT id,source_name,page,checksum,status FROM documents WHERE batch_id=?", (batch_id,))
+        documents = await db.execute_fetchall("SELECT id,source_name,page,checksum,status,error FROM documents WHERE batch_id=?", (batch_id,))
         copies = {}
         if spec.get("profile"):
             for checksum, name in await db.execute_fetchall("SELECT checksum,filename FROM duplicate_sources WHERE batch_id=?", (batch_id,)):
                 copies.setdefault(checksum,set()).add(name)
         ordered = []
-        for did, name, page, checksum, status in documents:
+        for did, name, page, checksum, status, error in documents:
             aliases = copies.get(checksum[:64],set()) | {name}
             names = sorted(aliases,key=natural_key)
             # Byte-identical scans use the earliest filename, independent of network arrival.
-            ordered.append((names[0],page,checksum,did,status))
+            ordered.append((names[0],page,checksum,did,status,error))
             if spec.get("duplicate_policy")=="classify" and page in (None,1):
-                ordered.extend((alias,page,checksum,None,status) for alias in names[1:])
+                ordered.extend((alias,page,checksum,None,status,error) for alias in names[1:])
         ordered.sort(key=lambda d:(natural_key(d[0]),d[1] or 0,d[2]))
         records = {}
         async with db.execute("SELECT document_id,record_index,data_json,unresolved FROM records WHERE batch_id=? ORDER BY record_index", (batch_id,)) as cur:
             async for did,index,raw,flag in cur:
                 records.setdefault(did,[]).append((index,raw,flag))
-        for position,(source,page,checksum,did,status) in enumerate(ordered):
+        for position,(source,page,checksum,did,status,error) in enumerate(ordered):
             pages=records.get(did,[])
             if did is None and status in ("complete","unresolved"):
                 pages=[(0,json.dumps({spec["class_field"]:"Duplicate","_duplicate":True}),False)]
+            if include_missing and not pages and status != "excluded":
+                if pending:
+                    yield pending
+                    pending=None
+                reason = error or ("No extracted record is available for this image yet."
+                                   if status in ("queued","processing") else "No extracted record was returned for this image.")
+                placeholder = {"_source_filename": source, "_page": page,
+                               "_unresolved_reason": str(reason)}
+                yield placeholder, True, source, page
+                last_position = position
+                continue
             for index,raw,unresolved in pages:
+                unresolved = bool(unresolved) or status not in ("complete", "excluded")
                 row=json.loads(raw)
                 row["_source_filename"]=source
                 identifier=row.get(key)
@@ -1749,6 +1761,7 @@ class BatchService:
 
     async def export_workbook(self, batch_id: str, include_issues: bool = True, partial: bool = False) -> bytes:
         from openpyxl import Workbook, load_workbook
+        from openpyxl.styles import PatternFill
         async with self._db() as db:
             async with db.execute("SELECT template_path,spec_id,template_json,status,total FROM batches WHERE id=?",(batch_id,)) as cur:
                 batch=await cur.fetchone()
@@ -1760,10 +1773,7 @@ class BatchService:
             if not batch["template_path"]:
                 return await self._export_default_workbook(db, batch_id, spec, include_issues, document_issues,
                                                            partial=partial, batch_status=batch["status"], total=batch["total"])
-            rows=[entry async for entry in self._record_rows(db,batch_id,spec)]
-        if partial:
-            # Partial exports contain completed records only; unresolved rows stay in Issues CSV.
-            rows = [entry for entry in rows if not entry[1]]
+            rows=[entry async for entry in self._record_rows(db,batch_id,spec,include_missing=partial)]
         meta = {"partial": bool(partial), "batch_status": batch["status"], "total_pages": batch["total"],
                 "rows": len(rows)}
         if spec.get("profile"):
@@ -1787,11 +1797,15 @@ class BatchService:
         else:
             mappings=suggest_mappings(field_list,template_info)
         sheet_specs=[]
+        bindings={f["name"]:f.get("binding") for f in field_list}
         for sheet in template_info["sheets"]:
             ws=wb[sheet["name"]]
             headers=sheet["headers"]
             header_row=sheet["header_row"]
             mapping={h:m["field"] for m in mappings for h in headers if m["column"]==f"{ws.title}!{h}"}
+            for header, source_field in list(mapping.items()):
+                if bindings.get(source_field)=="@filename": mapping[header]="_source_filename"
+                elif bindings.get(source_field)=="@page": mapping[header]="_page"
             for header, key in (("ImageName","_source_filename"),("Source filename","_source_filename"),
                                 ("Page","_page"),("AI status","_ai_status")):
                 if header in headers:
@@ -1832,6 +1846,8 @@ class BatchService:
                         from copy import copy
                         cell._style=copy(ws.cell(style_row,col)._style)
                         cell.number_format=ws.cell(style_row,col).number_format
+                    if unresolved and mapping.get(headers[col-1]) == "_source_filename":
+                        cell.fill = PatternFill("solid", fgColor="FFFF00")
                 if batch["template_path"] and ws.row_dimensions[style_row].height:
                     ws.row_dimensions[target_row].height=ws.row_dimensions[style_row].height
         if include_issues:
@@ -1855,6 +1871,8 @@ class BatchService:
                                        partial: bool = False, batch_status: str = "", total: int = 0) -> bytes:
         """Stream database rows into write-only sheets for bounded row-memory use."""
         from openpyxl import Workbook
+        from openpyxl.cell import WriteOnlyCell
+        from openpyxl.styles import PatternFill
         wb = Workbook(write_only=True)
         if partial:
             meta_sheet = wb.create_sheet("__meta")
@@ -1865,7 +1883,7 @@ class BatchService:
         issue_sheet = wb.create_sheet("Issues") if include_issues else None
         if issue_sheet:
             issue_sheet.append(["Source filename", "Page", "Issue", "AI status"])
-        async for record, unresolved, source, page in self._record_rows(db,batch_id,spec):
+        async for record, unresolved, source, page in self._record_rows(db,batch_id,spec,include_missing=partial):
             values = []
             for field in fields:
                 value = record.get(field["name"])
@@ -1875,7 +1893,10 @@ class BatchService:
                     value = json.dumps(value, ensure_ascii=False)
                 values.append(_excel_value(value))
             ai_status = "Unverified — unresolved values" if unresolved else "Unverified"
-            data_sheet.append([*values, _excel_value(source), page, ai_status])
+            source_cell = WriteOnlyCell(data_sheet, value=_excel_value(source))
+            if unresolved:
+                source_cell.fill = PatternFill("solid", fgColor="FFFF00")
+            data_sheet.append([*values, source_cell, page, ai_status])
             if issue_sheet and unresolved:
                 issue_sheet.append([_excel_value(source), page, _excel_value(record.get("_unresolved_reason") or "One or more required fields are missing or illegible."), "Unverified"])
         if issue_sheet:

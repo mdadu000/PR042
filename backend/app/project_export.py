@@ -5,6 +5,7 @@ from copy import copy
 from datetime import datetime
 
 from openpyxl import load_workbook
+from openpyxl.styles import PatternFill
 from openpyxl.styles.numbers import is_date_format
 from openpyxl.utils import get_column_letter, range_boundaries
 
@@ -61,6 +62,8 @@ def render(path, spec, rows, sanitize):
                 cell.value=value
                 if isinstance(value,str):
                     cell.data_type="s"
+                if unresolved and binding == "@filename":
+                    cell.fill = PatternFill("solid", fgColor="FFFF00")
             if ws.row_dimensions[header+1].height and not ws.row_dimensions[target].height:
                 ws.row_dimensions[target].height=ws.row_dimensions[header+1].height
         for obj in [*ws.tables.values(),ws.auto_filter]:
