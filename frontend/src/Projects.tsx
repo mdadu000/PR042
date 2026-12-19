@@ -1,5 +1,5 @@
-import {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react'
-import {BookOpenText, Check, FileSpreadsheet, LoaderCircle, LockKeyhole, Plus} from 'lucide-react'
+import {memo, useCallback, useEffect, useMemo, useState} from 'react'
+import {BookOpenText, Check, FileSpreadsheet, LoaderCircle, LockKeyhole} from 'lucide-react'
 import {DeleteSavedItem} from './DeleteSavedItem'
 
 type Entry={project_id:string;version:number;name:string;status:'select'|'review'|'approved';revision?:string;built_in?:boolean}
@@ -14,6 +14,8 @@ export type Profile=Entry & {
   p14?:{project?:string;series?:string;restricted_headers?:string[];restricted_batch_prefixes?:string[];scope_counts?:Record<string,number>;canonical_count?:number}|null
 }
 const idOf=(p:Entry)=>p.project_id+'/'+p.version
+const bestBuiltIn=(rows:Entry[])=>rows.filter(item=>item.built_in&&item.status==='approved')
+  .sort((a,b)=>b.version-a.version)[0]
 
 type ColumnRowProps={column:Column;restricted:boolean;value:string;types:string[];definitions:Record<string,{description?:string}>;definitionKeys:string[];onPick:(key:string,value:string)=>void}
 const ColumnRow=memo(function ColumnRow({column:c,restricted,value,types,definitions,definitionKeys,onPick}:ColumnRowProps){
@@ -32,7 +34,6 @@ const ColumnRow=memo(function ColumnRow({column:c,restricted,value,types,definit
     <small>{c.format} {c.zero_padded?'· Keep leading zeros':''} {definitions[value]?.description}</small>
   </div>
 })
-const stored='archive.project'
 async function api<T>(url='',init?:RequestInit):Promise<T>{
   const res=await fetch('/api/projects'+url,init)
   const data=await res.json()
@@ -43,14 +44,12 @@ export function Projects({onChange,locked}:{onChange:(p:Profile|null)=>void;lock
   const [list,setList]=useState<Entry[]>([])
   const [profile,setProfile]=useState<Profile|null>(null)
   const [editing,setEditing]=useState(false)
-  const [replace,setReplace]=useState(false)
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
   const [notice,setNotice]=useState('')
   const [review,setReview]=useState(false)
   const [all,setAll]=useState(false)
   const [visual,setVisual]=useState('')
-  const [choice,setChoice]=useState('')
   const [bindings,setBindings]=useState<Record<string,string>>({})
   const [continuation,setContinuation]=useState('')
   const [adjacent,setAdjacent]=useState('')
@@ -58,16 +57,13 @@ export function Projects({onChange,locked}:{onChange:(p:Profile|null)=>void;lock
   const [notes,setNotes]=useState('')
   const [seriesId,setSeriesId]=useState('')
   const [exception,setException]=useState(false)
-  const form=useRef<HTMLFormElement>(null)
   function show(p:Profile|null){
     setNotice('')
     setVisual('')
-    setProfile(p);setChoice(p?.selected||'');setReplace(false);setReview(false);setEditing(false)
+    setProfile(p);setReview(false);setEditing(false)
     setBindings(p?.mappings||{});setAll(false);setNotes(p?.instructions||'')
     setContinuation(p?.continuation_type||'');setAdjacent(p?.adjacent_record_key||'');setDuplicate(p?.duplicate_policy||'skip')
     setSeriesId(p?.series_id||'');setException(!!p?.client_exception_confirmed)
-    if(p) localStorage.setItem(stored,idOf(p))
-    else localStorage.removeItem(stored)
     onChange(p?.status==='approved'?p:null)
   }
   async function run(action:()=>Promise<Profile|null>){
@@ -85,9 +81,7 @@ export function Projects({onChange,locked}:{onChange:(p:Profile|null)=>void;lock
     void api<Entry[]>().then(async rows=>{
       if(!active)return
       setList(rows)
-      const saved=rows.find(p=>idOf(p)===localStorage.getItem(stored))
-      const builtIn=rows.find(p=>p.built_in)
-      const entry=(saved?.built_in?saved:builtIn)||saved||rows[0]
+      const entry=bestBuiltIn(rows)
       if(entry){
         const p=await api<Profile>('/'+idOf(entry))
         if(active)show(p)
@@ -95,23 +89,6 @@ export function Projects({onChange,locked}:{onChange:(p:Profile|null)=>void;lock
     }).catch(()=>{if(active)setError('Could not open projects. Check the local server.')}).finally(()=>{if(active)setBusy(false)})
     return ()=>{active=false}
   },[])
-  function prepare(){
-    const formElement=form.current!
-    const data=new FormData(formElement)
-    const guideInput=formElement.querySelector<HTMLInputElement>('input[name="guidelines"]')
-    const selectedGuides=Array.from(guideInput?.files||[])
-    if(selectedGuides.length>3){setError('Choose no more than three guideline documents.');return}
-    data.delete('guidelines')
-    selectedGuides.forEach(file=>data.append('guidelines',file))
-    for (const field of ['guidelines','guideline','reference']){
-      if(!(data.get(field) as File)?.name)data.delete(field)
-    }
-    if(profile){
-      data.set('project_id',profile.project_id);data.set('version',String(profile.version))
-      if(profile.status==='select')data.set('selected',choice)
-    }
-    void run(()=>api('',{method:'POST',body:data}))
-  }
   const p=profile
   const columns=p?.template?.columns||[]
   const remaining=columns.filter(c=>!bindings[c.key])
@@ -148,17 +125,11 @@ export function Projects({onChange,locked}:{onChange:(p:Profile|null)=>void;lock
     finally{setBusy(false)}
   }
   return <section className="panel workflow-panel projects">
-    <div className="panel-heading"><div className="step-badge">01</div><div><h2>Project</h2><p>{p?.built_in&&p.status==='approved'?'Built-in P14_042 format ready · no guideline upload needed':'Combine up to three guideline documents with a reference workbook'}</p></div></div>
+    <div className="panel-heading"><div className="step-badge">01</div><div><h2>Project</h2><p>{p?.built_in&&p.status==='approved'?'Built-in P14_042 format ready · no guideline upload needed':'Built-in P14_042 format loads automatically'}</p></div></div>
     <fieldset disabled={busy||locked}>
-      <div className="project-chooser"><select aria-label="Saved project" value={p?idOf(p):''} onChange={event=>{
-        const id=event.target.value;void run(()=>id?api('/'+id):Promise.resolve(null))
-      }}>
-        <option value="">Create a project</option>
-        {list.map(item=><option key={idOf(item)} value={idOf(item)}>{item.name} · v{item.version} · {item.status==='select'?'Select specification':item.status==='review'?'Review mappings':'Approved'}</option>)}
-      </select>
-      {p&&<button className="button button-outline" onClick={()=>show(null)}><Plus size={15}/> New project</button>}</div>
+      {p&&<div className="project-chooser"><span className="status-pill good">{p.name} · v{p.version} · Approved</span></div>}
       {notice&&<p role="status">{notice}</p>}
-      {p?.built_in&&p.status==='approved'&&!replace&&!editing&&<div className="built-in-card" role="status">
+      {p?.built_in&&p.status==='approved'&&!editing&&<div className="built-in-card" role="status">
         <Check size={17}/><div><b>Built-in format ready — no upload needed</b>
           <span>{p.name} · {columns.length} columns matching excelformat.xlsx · French dates, names, Header Language and P14_042 rules apply automatically to similar image sets.</span></div>
       </div>}
@@ -168,28 +139,13 @@ export function Projects({onChange,locked}:{onChange:(p:Profile|null)=>void;lock
           <BookOpenText size={15}/>{guide.name}</a>)}
         <a href={'/api/projects/'+idOf(p)+'/original/reference'}><FileSpreadsheet size={15}/>{p.reference.name}</a>
         {columns.length>0&&<span>{columns.length} columns · {p.template.sheets.reduce((n,s)=>n+s.example_count,0)} example rows · {p.guide.checkpoints.filter(c=>c.applied).length} saved sections used</span>}
-        {!replace&&!editing&&!p.built_in&&versions.length>0&&<DeleteSavedItem key={idOf(p)} kind="project" name={p.name}
+        {!editing&&!p.built_in&&versions.length>0&&<DeleteSavedItem key={idOf(p)} kind="project" name={p.name}
           version={p.version} count={versions.length} onDelete={all=>void remove(all)}/>}
       </div>}
-      {(!p||replace||p.status==='select')&&<form ref={form} key={p?idOf(p):'new'} onSubmit={e=>{e.preventDefault();prepare()}}>
-        <label>Project name<input name="name" defaultValue={p?.name} required maxLength={120}/></label>
-        {p?.status==='select'?<label>Guideline specification<select required value={choice} onChange={e=>setChoice(e.target.value)}>
-          <option value="">Select one project</option>{p.choices.map(x=><option key={x}>{x}</option>)}
-        </select></label>:<>
-          {replace&&<p>Leave either file empty to reuse the saved original. Earlier versions remain available.</p>}
-          <label>Guidelines · up to 3 documents<input name="guidelines" type="file" multiple required={!replace}
-            accept=".xlsx,.pdf,.docx,.odt,.pptx,.txt,.md,.json,.yaml,.yml,.xml,.csv,.html,.htm,.rtf,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff,.webp"
-            onChange={event=>setError(event.target.files&&event.target.files.length>3?'Choose no more than three guideline documents.':'')}/></label>
-          <label>Reference Excel · examples or blank template<input name="reference" type="file" required={!replace} accept=".xlsx"/></label>
-        </>}
-        <div className="inline-actions"><button type="submit" className="button button-primary">Compile locally</button>
-        {replace&&<button type="button" className="text-button" onClick={()=>show(p)}>Cancel</button>}</div>
-      </form>}
-      {p&&p.status!=='select'&&!replace&&latest&&<div className="inline-actions">
+      {p&&latest&&<div className="inline-actions">
         {p.status==='approved'&&<button className="text-button" onClick={()=>{if(editing)show(p);else{setEditing(true);onChange(null)}}}>{editing?'Discard edits':p.built_in?'Customize format':'Edit configuration'}</button>}
-        {!p.built_in&&<button className="text-button" onClick={()=>{setReplace(true);onChange(null)}}>Replace project files</button>}
       </div>}
-      {p&&!replace&&(p.status==='review'||editing)&&<div className="mapping-review">
+      {p&&(p.status==='review'||editing)&&<div className="mapping-review">
         <b>{p.selected||p.name} · {remaining.length} {remaining.length===1?'mapping':'mappings'} to resolve</b>
         <details open={!!p.guide.warnings.length}><summary>Guideline checks ({p.guide.warnings.length})</summary>
           <ul>{p.guide.warnings.map(w=><li key={w}>{w}</li>)}</ul>

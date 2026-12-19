@@ -127,6 +127,11 @@ async def test_cooldown_auto_recovery_and_duplicate_completion(tmp_path):
     s = BatchService(s.settings,fake)
     await s.initialize()
     try:
+        restarted = await s.batch_status(bid)
+        assert restarted["status"]=="paused"
+        assert "Application restarted" in restarted["paused_reason"]
+        assert restarted["counts"]["queued"]==1 and restarted["counts"]["complete"]==0
+        await s.resume_batch(bid)
         async with asyncio.timeout(7):
             while (await s.batch_status(bid))["status"]!="complete":
                 await asyncio.sleep(.1)

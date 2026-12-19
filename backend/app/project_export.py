@@ -30,6 +30,8 @@ def render(path, spec, rows, sanitize):
                 if cell.data_type == "f":
                     continue  # keep template formulas (summary rows, fixed cells)
                 cell.value = cell.comment = cell.hyperlink = None
+        base_styles = {index: copy(ws.cell(header + 1, index)._style)
+                       for index in range(1, len(sheet["headers"]) + 1)}
         for offset, (data, unresolved, source, page) in enumerate(rows,1):
             target = header+offset
             for index, label in enumerate(sheet["headers"],1):
@@ -49,7 +51,7 @@ def render(path, spec, rows, sanitize):
                     value = f.get("missing_value",spec.get("missing_value"))
                 cell = ws.cell(target,index)
                 if target>header+1 and not cell.has_style:
-                    cell._style = copy(ws.cell(header+1,index)._style)
+                    cell._style = copy(base_styles[index])
                 if isinstance(value,(dict,list)):
                     value = json.dumps(value,ensure_ascii=False)
                 if isinstance(value,str) and is_date_format(cell.number_format):
@@ -62,8 +64,8 @@ def render(path, spec, rows, sanitize):
                 cell.value=value
                 if isinstance(value,str):
                     cell.data_type="s"
-                if unresolved and binding == "@filename":
-                    cell.fill = PatternFill("solid", fgColor="FFFF00")
+                if binding == "@filename":
+                    cell.fill = PatternFill("solid", fgColor="FF0000") if unresolved else PatternFill(fill_type=None)
             if ws.row_dimensions[header+1].height and not ws.row_dimensions[target].height:
                 ws.row_dimensions[target].height=ws.row_dimensions[header+1].height
         for obj in [*ws.tables.values(),ws.auto_filter]:

@@ -243,7 +243,7 @@ async def test_template_formula_cells_are_rejected(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_duplicate_upload_skips_and_queued_upload_recovers_after_restart(tmp_path):
+async def test_duplicate_upload_skips_and_queued_upload_starts_paused_after_restart(tmp_path):
     fixture=Path(__file__).parent/"fixtures"/"synthetic_record.png"
     settings=Settings(_env_file=None, storage_dir=tmp_path/"storage", database_path=tmp_path/"db.sqlite3", worker_concurrency=1)
     settings.storage_dir.mkdir()
@@ -279,8 +279,15 @@ async def test_duplicate_upload_skips_and_queued_upload_recovers_after_restart(t
         await recovered._update_batch_status(owner)
     recovered.process_document=complete
     await recovered.initialize()
+    paused = await recovered.batch_status(batch)
+    assert paused["status"] == "paused"
+    assert "Application restarted" in paused["paused_reason"]
+    assert paused["counts"].get("complete") == 0 and paused["counts"].get("queued") == 1
+    assert recovered.queue.empty()
+    await recovered.resume_batch(batch)
     await asyncio.wait_for(recovered.queue.join(),timeout=5)
     assert (await recovered.batch_status(batch))["counts"].get("complete")==1
+    assert (await recovered.batch_status(another_batch))["status"]=="paused"
     await recovered.close()
 
 from fastapi import HTTPException

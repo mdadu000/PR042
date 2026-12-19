@@ -183,18 +183,25 @@ D. START EXTRACTION
 2. Keep the computer on and connected to the internet while processing.
 3. Watch the progress panel. You may see statuses such as queued,
    processing, completed, failed or paused.
-4. If the app pauses because of a provider quota or rate limit, it may
-   fail over to another configured provider or resume automatically.
-5. If the batch pauses because the request budget is exhausted,
+4. Use "Stop batch" to stop active work and "Resume batch" to continue
+   from the remaining queued images.
+5. If the app pauses because of a provider quota or rate limit, it may
+   fail over to another configured provider or resume automatically. The
+   provider limit message appears as a notice at the top right of the page.
+6. If the batch pauses because the request budget is exhausted,
    increase the budget, reconfirm permission and resume.
-6. Do not run a second backend on the same computer.
+7. Do not run a second backend on the same computer.
+8. If you stop and start the application again, old in-progress work is
+   not resumed automatically and the dashboard starts fresh. Open
+   "Batch history" to find old batches, press "Resume" on any incomplete
+   batch, or use "Open batch" to view it.
 
 E. DOWNLOAD THE RESULT
 When the batch finishes (or while some images are still pending):
 1. Click "Draft Excel" and save the file from your browser.
    Draft Excel includes EVERY uploaded image, even unresolved or pending ones.
    If an image is unresolved or unfinished, its image number (ImageName cell)
-   is highlighted in yellow, and any data already extracted is kept in that row.
+   is highlighted in red, and any data already extracted is kept in that row.
 2. Click "Issues CSV" and review any flagged pages or fields.
 3. The server also saves copies under:
    storage\exports
@@ -203,14 +210,15 @@ When the batch finishes (or while some images are still pending):
 4. Open the Excel file and check the rows before delivering it.
 
 There is no separate "Completed Excel" button; use "Draft Excel" for the
-latest workbook at any stage and check the yellow highlighted image numbers.
+latest workbook at any stage and check the red highlighted image numbers.
 
 Expected Excel layout:
 - Sheet matching the reference workbook format.
 - 92 columns in workbook order.
 - One row per extracted record (plus highlighted rows for unresolved images
   that have no extracted record yet, so no image is missing).
-- Yellow highlight only on the ImageName cell of unresolved/unfinished rows.
+- Red highlight only on the ImageName cell of unresolved/unfinished rows.
+  Completed rows have no highlight.
 - Header Language is "fr" for French records.
 - Birth months are French abbreviations such as janv, fevr, mars, avr,
   mai, juin, juil, aout, sept, oct, nov, dec.
@@ -240,6 +248,8 @@ After editing .env:
 1. Run stop.ps1.
 2. Run start.ps1 again.
 3. Refresh the browser.
+Old in-progress batches stay paused after restart. Resume incomplete
+batches from "Batch history" when you are ready.
 
 
 10. COMMON PROBLEMS AND FIXES

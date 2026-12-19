@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QuotaNotice, quotaBannerText, type QuotaInfo } from './QuotaNotice'
@@ -22,18 +22,20 @@ function setup(overrides: Partial<ComponentProps<typeof QuotaNotice>> = {}) {
   return props
 }
 
-describe('QuotaNotice modal', () => {
-  it('shows provider, counts and next action, and explains when all configured providers are exhausted', () => {
+describe('QuotaNotice top-right notification', () => {
+  it('shows provider, counts and next action as a non-modal notice', () => {
     setup()
-    const dialog = screen.getByRole('alertdialog')
-    expect(dialog).toHaveAccessibleName('Provider limit reached')
-    expect(screen.getByText('NVIDIA · nvidia:qwen')).toBeInTheDocument()
-    expect(screen.getByText('Quota exhausted')).toBeInTheDocument()
-    expect(screen.getByText(/80 images processed successfully/)).toBeInTheDocument()
-    expect(screen.getByText(/20 remain/)).toBeInTheDocument()
-    expect(screen.getByText(/All configured providers are exhausted/)).toBeInTheDocument()
-    expect(screen.getByText(/\.env, restart the backend/)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Open settings/ })).toBeInTheDocument()
+    const notice = screen.getByRole('status', { name: 'Provider limit reached' })
+    expect(notice).toHaveClass('quota-notice')
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(document.querySelector('.modal-backdrop')).toBeNull()
+    expect(within(notice).getByText('NVIDIA · nvidia:qwen')).toBeInTheDocument()
+    expect(within(notice).getByText('Quota exhausted')).toBeInTheDocument()
+    expect(within(notice).getByText(/80 images processed successfully/)).toBeInTheDocument()
+    expect(within(notice).getByText(/20 remain/)).toBeInTheDocument()
+    expect(within(notice).getByText(/All configured providers are exhausted/)).toBeInTheDocument()
+    expect(within(notice).getByText(/\.env, restart the backend/)).toBeInTheDocument()
+    expect(within(notice).getByRole('button', { name: /Open settings/ })).toBeInTheDocument()
   })
 
   it('Resume posts acknowledge_quota=true to the batch resume endpoint', async () => {
@@ -45,18 +47,19 @@ describe('QuotaNotice modal', () => {
     await waitFor(() => expect(props.onResume).toHaveBeenCalledOnce())
   })
 
-  it('Escape does not dismiss a paused batch, but dismisses a continuing failover notice', () => {
+  it('keeps the paused notice without a dismiss control, while a continuing failover notice can be dismissed', () => {
     const props = setup()
-    fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' })
-    expect(props.onDismiss).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: /Dismiss/ })).not.toBeInTheDocument()
     cleanup()
     const continuing = setup({
       paused: false,
       quota: { ...quota, policy: 'failover', next_resume_at: null, remaining_eligible_providers: ['gemini'] },
     })
-    expect(screen.getByText(/Continuing with gemini/)).toBeInTheDocument()
-    fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' })
+    const notice = screen.getByRole('status', { name: 'Provider limit reached' })
+    expect(within(notice).getByText(/Continuing with gemini/)).toBeInTheDocument()
+    fireEvent.click(within(notice).getByRole('button', { name: 'Dismiss' }))
     expect(continuing.onDismiss).toHaveBeenCalledOnce()
+    expect(props.onDismiss).not.toHaveBeenCalled()
   })
 
   it('names the provider that hit the limit and says which provider took over', () => {
@@ -69,11 +72,11 @@ describe('QuotaNotice modal', () => {
       },
       completed: 40, remaining: 12,
     })
-    const dialog = screen.getByRole('alertdialog')
-    expect(dialog).toHaveTextContent('Groq · groq:qwen-vision')
-    expect(dialog).toHaveTextContent('Rate limit reached')
-    expect(dialog).toHaveTextContent('Groq hit the limit. Switching to NVIDIA, Google Gemini.')
-    expect(dialog).toHaveTextContent('Providers still available: NVIDIA, Google Gemini.')
+    const notice = screen.getByRole('status', { name: 'Provider limit reached' })
+    expect(notice).toHaveTextContent('Groq · groq:qwen-vision')
+    expect(notice).toHaveTextContent('Rate limit reached')
+    expect(notice).toHaveTextContent('Groq hit the limit. Switching to NVIDIA, Google Gemini.')
+    expect(notice).toHaveTextContent('Providers still available: NVIDIA, Google Gemini.')
     expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
   })
 

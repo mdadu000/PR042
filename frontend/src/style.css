@@ -203,6 +203,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .toast button { display:grid; place-items:center; margin-left:4px; padding:3px; color:inherit; border:0; background:transparent; }
 .toast-success { color:#246f5e; background:#f3faf6; border-color:#d4e9df; }
 .toast-error { color:#a14f4b; background:#fff8f7; border-color:#f0d7d4; }
+.quota-notice { position:fixed; z-index:35; top:78px; right:20px; width:min(380px,calc(100vw - 28px)); max-height:calc(100vh - 104px); overflow:auto; padding:16px; border:1px solid #f0e5c8; border-radius:14px; color:#7d5b22; background:#fffdf7; box-shadow:0 16px 42px #132c2526; font-size:11px; line-height:1.5; }
+.quota-notice-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:12px; }
+.quota-notice-head .eyebrow { margin:0 0 4px; font-size:9px; }
+.quota-notice-head h2 { margin:0; color:#5c4722; font-size:16px; letter-spacing:-.02em; }
+.quota-notice-source { display:flex; align-items:center; gap:9px; margin-bottom:10px; padding:10px; border:1px solid #f0e5c8; border-radius:9px; background:#fcf8ee; }
+.quota-notice-source>div { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.quota-notice-source b { font-size:11px; overflow-wrap:anywhere; }
+.quota-notice-source span { font-size:10px; }
+.quota-notice p { margin:8px 0; }
+.quota-notice .micro-copy { color:#9a835d; }
+.quota-notice-actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:13px; }
 .history-panel { padding:24px; }
 .history-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:19px; }
 .history-heading h1 { margin:7px 0 5px; color:var(--forest); font-size:25px; letter-spacing:-.04em; }
@@ -315,6 +326,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   .records-table td,.records-table th { padding:0 8px; }
   .modal-backdrop { padding:11px; }
   .modal { padding:17px; }
+  .quota-notice { top:68px; right:10px; width:calc(100vw - 20px); max-height:calc(100vh - 84px); }
   .setting-grid,.detail-grid { grid-template-columns:1fr; gap:0; }
   .connection-status { align-items:flex-start; flex-wrap:wrap; }
   .connection-status .button { margin-left:16px; }

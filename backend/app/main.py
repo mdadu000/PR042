@@ -125,6 +125,7 @@ async def _settings_payload():
             "automatic": settings.ai_routing_mode == "adaptive_parallel", "max_approved_models": settings.max_approved_models,
             "free_tier_only": settings.free_tier_only, "quota_exhaustion_policy": settings.quota_exhaustion_policy,
             "max_quota_wait_seconds": settings.max_quota_wait_seconds,
+            "session_id": batch_service.session_id,
             "configured_providers": provider.configured_providers(),
             "providers": catalogs, "verified_models": provider.verified_models(), "cooldowns": cooldowns}
 
@@ -299,6 +300,7 @@ async def add_batch_upload(batch_id: str, file: UploadFile = File(...), sha256: 
 
 
 @app.post("/api/batches/{batch_id}/pause")
+@app.post("/api/batches/{batch_id}/stop")
 async def pause_batch(batch_id: str):
     await batch_service.pause(batch_id)
     return {"status": "paused"}

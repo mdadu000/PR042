@@ -142,6 +142,7 @@ async def test_hundred_images_limit_at_eighty_keeps_work_safe(tmp_path, policy):
             for offset, row in enumerate(values, 2):
                 name = row[headers.index("ImageName")]
                 if sheet.cell(offset, image_col).fill.fill_type == "solid":
+                    assert sheet.cell(offset, image_col).fill.fgColor.rgb[-6:] == "FF0000"
                     highlighted.append(name)
                 n = int(name.removeprefix("scan").removesuffix(".png"))
                 if name in highlighted:

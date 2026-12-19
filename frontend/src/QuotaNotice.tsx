@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useState } from 'react'
 import { AlertCircle, ArrowRight, RefreshCw, Settings as SettingsIcon, X } from 'lucide-react'
 
 export type QuotaEvent = {
@@ -85,37 +85,13 @@ type Props = {
 }
 
 export function QuotaNotice({ batchId, quota, completed, remaining, paused, onResume, onDismiss, onViewDetails, onOpenSettings }: Props) {
-  const dialog = useRef<HTMLElement>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-
-  useEffect(() => {
-    const first = dialog.current?.querySelector<HTMLElement>('button:not([disabled]), [href]')
-    first?.focus()
-  }, [])
 
   if (!quota.active) return null
   const latest = quota.events[0]
   const noProviders = paused && quota.remaining_eligible_providers.length === 0
   const hit = latest && latest.provider !== 'all' ? latest.provider : ''
-
-  function onKeyDown(event: KeyboardEvent<HTMLElement>) {
-    if (event.key === 'Escape') {
-      // Escape never hides the dialog while the batch waits for the user.
-      if (!paused) onDismiss()
-      return
-    }
-    if (event.key !== 'Tab') return
-    const items = dialog.current?.querySelectorAll<HTMLElement>('button:not([disabled]), [href]')
-    if (!items || items.length === 0) return
-    const first = items[0]
-    const last = items[items.length - 1]
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault(); last.focus()
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault(); first.focus()
-    }
-  }
 
   async function resume() {
     setBusy(true); setError('')
@@ -132,39 +108,37 @@ export function QuotaNotice({ batchId, quota, completed, remaining, paused, onRe
   }
 
   return (
-    <div className="modal-backdrop" role="presentation">
-      <section ref={dialog} className="modal" role="alertdialog" aria-modal="true" aria-labelledby="quota-title"
-        aria-describedby="quota-description" onKeyDown={onKeyDown}>
-        <div className="modal-head">
-          <div>
-            <p className="eyebrow">PROVIDER LIMIT</p>
-            <h2 id="quota-title">Provider limit reached</h2>
-          </div>
-          {!paused && <button type="button" className="icon-button" onClick={onDismiss} aria-label="Dismiss quota notice"><X size={18} /></button>}
+    <aside className="quota-notice" role="status" aria-live="polite" aria-label="Provider limit reached"
+      aria-describedby="quota-description">
+      <div className="quota-notice-head">
+        <div>
+          <p className="eyebrow">PROVIDER LIMIT</p>
+          <h2 id="quota-title">Provider limit reached</h2>
         </div>
-        <div className="notice notice-warn" role="note">
-          <AlertCircle size={18} />
-          <div>
-            <b>{latest && latest.provider !== 'all' ? `${providerLabel(latest.provider)} · ${latest.model}` : 'Configured provider'}</b>
-            <span>{latest ? quotaReason(latest.kind) : 'Provider limit reached'}</span>
-          </div>
+        {!paused && <button type="button" className="icon-button" onClick={onDismiss} aria-label="Dismiss quota notice"><X size={18} /></button>}
+      </div>
+      <div className="quota-notice-source">
+        <AlertCircle size={18} />
+        <div>
+          <b>{latest && latest.provider !== 'all' ? `${providerLabel(latest.provider)} · ${latest.model}` : 'Configured provider'}</b>
+          <span>{latest ? quotaReason(latest.kind) : 'Provider limit reached'}</span>
         </div>
-        <p id="quota-description">
-          {completed} image{completed === 1 ? '' : 's'} processed successfully · {remaining} remain.
-          Saved records are safe. Remaining images stay queued and are not lost.
-        </p>
-        <p role="status">{quotaNextAction(quota, paused)}</p>
-        {hit && quota.remaining_eligible_providers.length > 0 &&
-          <p className="micro-copy">Limit source: {providerLabel(hit)}. Providers still available: {quota.remaining_eligible_providers.map(providerLabel).join(', ')}.</p>}
-        <p className="micro-copy">Continuation policy: {quota.policy}{latest?.detail?.reason ? ` · ${String(latest.detail.reason)}` : ''}</p>
-        {error && <p className="validation-note" role="alert">{error}</p>}
-        <div className="modal-actions">
-          {noProviders && <button type="button" className="button button-outline" onClick={onOpenSettings}><SettingsIcon size={15} /> Open settings</button>}
-          <button type="button" className="button button-quiet" onClick={onViewDetails}>View details <ArrowRight size={14} /></button>
-          {!paused && <button type="button" className="button button-quiet" onClick={onDismiss}>Dismiss</button>}
-          {paused && <button type="button" className="button button-primary" disabled={busy} onClick={() => void resume()}><RefreshCw size={15} /> {busy ? 'Resuming…' : 'Resume'}</button>}
-        </div>
-      </section>
-    </div>
+      </div>
+      <p id="quota-description">
+        {completed} image{completed === 1 ? '' : 's'} processed successfully · {remaining} remain.
+        Saved records are safe. Remaining images stay queued and are not lost.
+      </p>
+      <p>{quotaNextAction(quota, paused)}</p>
+      {hit && quota.remaining_eligible_providers.length > 0 &&
+        <p className="micro-copy">Limit source: {providerLabel(hit)}. Providers still available: {quota.remaining_eligible_providers.map(providerLabel).join(', ')}.</p>}
+      <p className="micro-copy">Continuation policy: {quota.policy}{latest?.detail?.reason ? ` · ${String(latest.detail.reason)}` : ''}</p>
+      {error && <p className="validation-note" role="alert">{error}</p>}
+      <div className="quota-notice-actions">
+        {noProviders && <button type="button" className="button button-outline small" onClick={onOpenSettings}><SettingsIcon size={15} /> Open settings</button>}
+        <button type="button" className="button button-quiet small" onClick={onViewDetails}>View details <ArrowRight size={14} /></button>
+        {!paused && <button type="button" className="button button-quiet small" onClick={onDismiss}>Dismiss</button>}
+        {paused && <button type="button" className="button button-primary small" disabled={busy} onClick={() => void resume()}><RefreshCw size={15} /> {busy ? 'Resuming…' : 'Resume'}</button>}
+      </div>
+    </aside>
   )
 }

@@ -3,6 +3,7 @@ import asyncio
 import time
 import math
 from collections import OrderedDict
+from copy import copy
 import csv
 import hashlib
 import io
@@ -164,6 +165,7 @@ class BatchService:
         self.compiled = OrderedDict()
         self.checkpoints = asyncio.Event()
         self.recovery = None
+        self.session_id = uuid.uuid4().hex
         self.upload_semaphore=asyncio.Semaphore(settings.concurrent_uploads)
         self.decode_semaphore=asyncio.Semaphore(settings.max_concurrent_image_decoding)
 
@@ -247,10 +249,12 @@ class BatchService:
 
             await db.commit()
             await db.execute("UPDATE documents SET status='cancelled' WHERE status IN ('processing','queued') AND batch_id IN (SELECT id FROM batches WHERE status='cancelled')")
-            async with db.execute("SELECT d.id FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.status IN ('queued','processing') AND b.status NOT IN ('cancelled','paused','waiting','paused_quota') ORDER BY d.batch_id,d.position") as cur:
-                queued = [row[0] for row in await cur.fetchall()]
-            await db.execute("UPDATE documents SET status='queued' WHERE status='processing' AND batch_id IN (SELECT id FROM batches WHERE status!='cancelled')")
+            await db.execute("DELETE FROM routing_wait")
+            await db.execute("UPDATE batches SET status='paused',paused_reason=?,updated_at=CURRENT_TIMESTAMP WHERE status IN ('queued','processing','waiting')",
+                             ("Application restarted. Open this batch from Batch history and press Resume to continue.",))
+            await db.execute("UPDATE documents SET status='queued',error=NULL WHERE status='processing' AND batch_id IN (SELECT id FROM batches WHERE status!='cancelled')")
             await db.commit()
+            self.checkpoints.clear()
         self.closing = False
         if paused and paused[0] == "1":
             self.provider_ready.clear()
@@ -258,8 +262,6 @@ class BatchService:
             self.provider_ready.set()
         self.workers = [asyncio.create_task(self._worker()) for _ in range(max(1, self.settings.worker_concurrency))]
         self.recovery = asyncio.create_task(self._recover())
-        for item in queued:
-            self.queue.put_nowait(item)
 
     async def close(self):
         self.closing = True
@@ -1610,7 +1612,7 @@ class BatchService:
     async def pause(self,batch_id):
         async with self._db() as db:
             await db.execute("DELETE FROM routing_wait WHERE batch_id=?",(batch_id,))
-            await db.execute("UPDATE batches SET status='paused' WHERE id=? AND status IN ('queued','processing','waiting')",(batch_id,))
+            await db.execute("UPDATE batches SET status='paused',paused_reason=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('queued','processing','waiting')",(batch_id,))
             await db.commit()
 
     async def cancel(self, batch_id: str):
@@ -1823,9 +1825,13 @@ class BatchService:
                     if cell.value is not None: cell.value=None
         if not sheet_specs:
             raise ValueError("No fields are mapped to template columns. Review the field mappings.")
+        style_snapshots = []
+        for ws, headers, header_row, mapping in sheet_specs:
+            style_row = header_row + 1
+            style_snapshots.append({col: copy(ws.cell(style_row, col)._style) for col in range(1, len(headers) + 1)})
         for row_offset,(data, unresolved, source, page) in enumerate(rows,1):
             data["_ai_status"]="Unverified" if not unresolved else "Unverified — unresolved values"
-            for ws,headers,header_row,mapping in sheet_specs:
+            for sheet_index,(ws,headers,header_row,mapping) in enumerate(sheet_specs):
                 vals=[]
                 for header in headers:
                     source_field=mapping.get(header)
@@ -1842,12 +1848,11 @@ class BatchService:
                 style_row=header_row+1
                 for col,value in enumerate(vals,1):
                     cell=ws.cell(target_row,col,value=value)
-                    if batch["template_path"] and target_row!=style_row and ws.cell(style_row,col).has_style:
-                        from copy import copy
-                        cell._style=copy(ws.cell(style_row,col)._style)
+                    if batch["template_path"] and target_row!=style_row:
+                        cell._style=copy(style_snapshots[sheet_index][col])
                         cell.number_format=ws.cell(style_row,col).number_format
-                    if unresolved and mapping.get(headers[col-1]) == "_source_filename":
-                        cell.fill = PatternFill("solid", fgColor="FFFF00")
+                    if mapping.get(headers[col-1]) == "_source_filename":
+                        cell.fill = PatternFill("solid", fgColor="FF0000") if unresolved else PatternFill(fill_type=None)
                 if batch["template_path"] and ws.row_dimensions[style_row].height:
                     ws.row_dimensions[target_row].height=ws.row_dimensions[style_row].height
         if include_issues:
@@ -1895,7 +1900,7 @@ class BatchService:
             ai_status = "Unverified — unresolved values" if unresolved else "Unverified"
             source_cell = WriteOnlyCell(data_sheet, value=_excel_value(source))
             if unresolved:
-                source_cell.fill = PatternFill("solid", fgColor="FFFF00")
+                source_cell.fill = PatternFill("solid", fgColor="FF0000")
             data_sheet.append([*values, source_cell, page, ai_status])
             if issue_sheet and unresolved:
                 issue_sheet.append([_excel_value(source), page, _excel_value(record.get("_unresolved_reason") or "One or more required fields are missing or illegible."), "Unverified"])

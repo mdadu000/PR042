@@ -1,6 +1,6 @@
 import { ModelPool } from './Performance'
 import { Projects, type Profile } from './Projects'
-import { QuotaNotice, quotaBannerText, type QuotaInfo } from './QuotaNotice'
+import { QuotaNotice, type QuotaInfo } from './QuotaNotice'
 import { ProviderStatus } from './ProviderStatus'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import { sha256 } from '@noble/hashes/sha2.js'
@@ -36,6 +36,7 @@ type Settings = {
   processing_mode: string; enable_fallback_model: boolean; provider_paused: boolean; max_batch_files: number
   max_batch_mb: number; max_guideline_mb: number; max_template_mb: number; max_image_mb: number; max_pdf_mb: number
   concurrent_uploads: number; min_free_disk_gb: number; usage: Usage; quota_exhaustion_policy?: string
+  session_id?: string
   configured_providers?: string[]
   providers?: Array<{ provider: string; enabled: boolean; credential_configured: boolean; verified: boolean; models?: Array<{ id: string; capability: string; use: string; check_status: string }> }>
 }
@@ -57,7 +58,7 @@ function recordSource(row: RecordRow) { return String(row._source_filename || ''
 function statusTone(status: string) {
   if (status === 'complete') return 'good'
   if (status === 'failed' || status === 'cancelled') return 'bad'
-  if (status === 'unresolved' || status === 'partial' || status === 'paused_quota') return 'warn'
+  if (status === 'unresolved' || status === 'partial' || status === 'paused_quota' || status === 'paused') return 'warn'
   return 'active'
 }
 
@@ -83,7 +84,11 @@ export default function App() {
   const [free, setFree] = useState(false)
   const [externalConsent, setExternalConsent] = useState(false)
   const [files, setFiles] = useState<File[]>([])
-  const [batchId, setBatchId] = useState(localStorage.getItem('historical-ai-batch') || '')
+  const storedBatch = useRef(localStorage.getItem('historical-ai-batch') || '')
+  const storedSession = useRef(localStorage.getItem('historical-ai-batch-session') || '')
+  const sessionRef = useRef('')
+  const [batchId, setBatchId] = useState('')
+  const [serverSession, setServerSession] = useState('')
   const activeBatchId = useRef(batchId)
   activeBatchId.current = batchId
   const [batch, setBatch] = useState<Batch | null>(null)
@@ -114,7 +119,25 @@ export default function App() {
 
   const refreshSettings = useCallback(async () => {
     try {
-      setSettings(await request<Settings>('/settings')); setConnected(true)
+      const next = await request<Settings>('/settings')
+      setSettings(next); setConnected(true)
+      const nextSession = next.session_id || ''
+      if (nextSession) {
+        const previous = sessionRef.current
+        if (previous && previous !== nextSession) {
+          localStorage.removeItem('historical-ai-batch')
+          localStorage.removeItem('historical-ai-batch-session')
+          setBatchId(''); setBatch(null); setRecords([]); resultState.current = ''
+        } else if (!previous) {
+          if (storedBatch.current && storedSession.current === nextSession) setBatchId(storedBatch.current)
+          else if (storedBatch.current) {
+            localStorage.removeItem('historical-ai-batch')
+            localStorage.removeItem('historical-ai-batch-session')
+          }
+        }
+        sessionRef.current = nextSession
+        setServerSession(nextSession)
+      }
       try {
         const configured = await request<{ names?: string[] }>('/providers/configured')
         if (Array.isArray(configured.names)) setConfiguredProviders(configured.names)
@@ -139,6 +162,10 @@ export default function App() {
   useEffect(() => {
     if (!batchId) return
     localStorage.setItem('historical-ai-batch', batchId)
+    if (serverSession) localStorage.setItem('historical-ai-batch-session', serverSession)
+  }, [batchId, serverSession])
+  useEffect(() => {
+    if (!batchId) return
     void refreshBatch()
     const timer = window.setInterval(() => { void refreshBatch(); void refreshSettings() }, 2500)
     return () => window.clearInterval(timer)
@@ -280,16 +307,23 @@ export default function App() {
     }
     await request('/batches/' + encodeURIComponent(batchId) + '/' + action + query, { method: 'POST' })
     await refreshBatch()
-    setMessage({ pause: 'Batch paused. In-flight work will finish.', cancel: 'Queued processing has been cancelled.', retry: 'Unsuccessful documents have been queued for retry.', resume: 'Batch resumed from the next unprocessed image.' }[action])
+    setMessage({ pause: 'Batch stopped. Remaining images stay queued; press Resume to continue.', cancel: 'Queued processing has been cancelled.', retry: 'Unsuccessful documents have been queued for retry.', resume: 'Batch resumed from the next unprocessed image.' }[action])
   }
 
   async function loadHistory() {
     const data = await request<{ batches: HistoryEntry[] }>('/batches'); setHistory(data.batches); setPage('history')
   }
-  async function resumeHistoryBatch(id: string) {
-    await request(`/batches/${encodeURIComponent(id)}/resume?acknowledge_quota=true`, { method: 'POST' })
+  async function resumeHistoryBatch(entry: HistoryEntry) {
+    const id = encodeURIComponent(entry.id)
+    if (entry.status === 'partial') await request(`/batches/${id}/retry`, { method: 'POST' })
+    else await request(`/batches/${id}/resume?acknowledge_quota=true`, { method: 'POST' })
     await loadHistory()
     setMessage('Batch resumed. Open it to see progress.')
+  }
+  async function stopHistoryBatch(id: string) {
+    await request(`/batches/${encodeURIComponent(id)}/pause`, { method: 'POST' })
+    await loadHistory()
+    setMessage('Batch stopped. Open it or press Resume when ready.')
   }
 
   async function openSettings() {
@@ -361,14 +395,10 @@ export default function App() {
 
     <main className="page-wrap">
       {page === 'dashboard' ? <>
-        <section className="hero-row"><div><div className="kicker"><Sparkles size={14} /> HISTORICAL DOCUMENT EXTRACTION</div><h1>From archive to <span>organized records.</span></h1><p>Drop scans and extract with the built-in P14_042 format — no guideline upload needed. Custom guidelines remain optional.</p></div><div className="hero-note"><ShieldCheck size={18} /><span>Guidelines compiled locally<br /><b>Cloud extraction uses configured keys only</b></span></div></section>
+        <section className="hero-row"><div><div className="kicker"><Sparkles size={14} /> HISTORICAL DOCUMENT EXTRACTION</div><h1>From archive to <span>organized records.</span></h1><p>Drop scans and extract with the built-in P14_042 format — no guideline upload needed.</p></div><div className="hero-note"><ShieldCheck size={18} /><span>Guidelines compiled locally<br /><b>Cloud extraction uses configured keys only</b></span></div></section>
 
         {!connected && <div className="notice notice-error"><CloudOff size={18} /><div><b>Backend unavailable</b><span>Start the local API service to compile projects or access saved batches.</span></div></div>}
         {settings?.provider_paused && <div className="notice notice-warn"><AlertCircle size={19} /><div><b>Provider queue paused</b><span>Completed results are saved. Check the failed page for details, then resume when the service is available.</span></div><button className="button button-outline" onClick={() => void runTask(resumeProvider)}>Resume queue</button></div>}
-        {quota.active && batch && <div className="notice notice-warn" role="status" aria-live="polite"><AlertCircle size={19} /><div><b>Provider limit</b><span>{quotaBannerText(quota, completedCount, remainingCount)}</span></div>
-          <button className="button button-quiet" onClick={() => { setDismissedQuota(''); document.getElementById('batch-issues')?.scrollIntoView({ behavior: 'smooth' }) }}>View details</button>
-          {quotaPaused && <button className="button button-outline" onClick={() => void runTask(() => batchAction('resume'))}><RefreshCw size={15} /> Resume</button>}
-        </div>}
 
         <div className="dashboard-grid">
           <div className="workflow-stack">
@@ -416,7 +446,8 @@ export default function App() {
               {batch ? <><div className="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: `${progress}%` }} /></div><div className="progress-caption"><b>{doneCount} of {batch.total} pages</b><span>{progress}%</span></div><div className="metric-grid"><Metric label="Queued" value={batch.counts.queued} /><Metric label="Processing" value={batch.counts.processing} /><Metric label="Completed" value={batch.counts.complete} /><Metric label="Failed" value={batch.counts.failed} /><Metric label="Unresolved" value={batch.counts.unresolved} /><Metric label="Cancelled" value={batch.counts.cancelled || 0} /><Metric label="Excluded by guideline" value={batch.counts.excluded || 0} /></div><div className="time-stats"><div><Clock3 size={15} /><span>Elapsed</span><b>{formatDuration(batch.elapsed_seconds)}</b></div><div><Activity size={15} /><span>Throughput</span><b>{batch.throughput_per_minute ? `${batch.throughput_per_minute}/min` : 'Calculating'}</b></div><div><ArrowRight size={15} /><span>Est. remaining</span><b>{formatDuration(batch.eta_seconds)}</b></div></div>{batch.project && <div className="project-files"><span>{batch.project.series || 'Project batch'} {'\u00b7'} v{batch.project.version}</span><span>{(JSON.parse(batch.project.models) as string[]).join(' / ')}</span><span>{batch.project.used} of {batch.project.budget} requests used {'\u00b7'} {batch.project.duplicates} duplicate files</span></div>}<div className="batch-controls">
                 {batch.waiting && <><p role="status">Waiting for capacity. {batch.waiting.reason} {batch.waiting.until ? 'Automatic retry after ' + new Date(batch.waiting.until * 1000).toLocaleString() : 'Check the provider settings and verify access.'}</p><button type="button" className="text-button" onClick={() => void runTask(resumeProvider)}>Recheck availability</button></>}
                 {batch.status === 'paused_quota' && <p role="status">Paused after a provider limit. {batch.paused_reason}</p>}
-                {['processing', 'waiting'].includes(batch.status) && <button className="button button-outline full-width" onClick={() => void runTask(() => batchAction('pause'))}>Pause batch</button>}
+                {batch.status === 'paused' && batch.paused_reason && <p role="status">{batch.paused_reason}</p>}
+                {['queued', 'processing', 'waiting'].includes(batch.status) && <button className="button button-outline full-width" onClick={() => void runTask(() => batchAction('pause'))}>Stop batch</button>}
                 {['paused', 'paused_quota'].includes(batch.status) && <button className="button button-outline full-width" disabled={!!batch.project && batch.project.used >= batch.project.budget && (budget <= batch.project.budget || !free)} onClick={() => void runTask(() => batchAction('resume'))}><RefreshCw size={15} /> {batch.project && budget > batch.project.budget && free ? 'Resume with ' + budget + ' requests' : 'Resume batch'}</button>}
                 {batch.status === 'paused' && batch.project && batch.project.used >= batch.project.budget && <p>Raise the request cap and confirm available free usage to resume.</p>}
                 {['queued', 'processing', 'waiting'].includes(batch.status) && <button className="button button-outline full-width" onClick={() => void runTask(() => batchAction('cancel'))}>Cancel queued work</button>}
@@ -427,7 +458,7 @@ export default function App() {
           </aside>
         </div>
 
-        {batch && <section className="panel results-panel" id="batch-issues"><div className="results-heading"><div><div className="eyebrow">EXTRACTION OUTPUT</div><h2>Records <span>{records.length}</span></h2><p>Extracted values are generated by AI and have not been verified. Draft Excel includes every uploaded image; unresolved image numbers are highlighted in yellow.</p></div><div className="result-actions"><button className="button button-primary" onClick={() => void runTask(downloadWorkbook)} disabled={!batch.total} title="Includes every uploaded image; unresolved image numbers are highlighted in yellow."><Download size={15} /> Draft Excel</button><button className="button button-quiet" onClick={() => void runTask(downloadIssues)} disabled={!hasIssues}><FileText size={15} /> Issues CSV</button></div></div>
+        {batch && <section className="panel results-panel" id="batch-issues"><div className="results-heading"><div><div className="eyebrow">EXTRACTION OUTPUT</div><h2>Records <span>{records.length}</span></h2><p>Extracted values are generated by AI and have not been verified. Draft Excel includes every uploaded image; unresolved image numbers are highlighted in red.</p></div><div className="result-actions"><button className="button button-primary" onClick={() => void runTask(downloadWorkbook)} disabled={!batch.total} title="Includes every uploaded image; unresolved image numbers are highlighted in red."><Download size={15} /> Draft Excel</button><button className="button button-quiet" onClick={() => void runTask(downloadIssues)} disabled={!hasIssues}><FileText size={15} /> Issues CSV</button></div></div>
           <div className="results-toolbar"><div className="search-box"><Search size={16} /><input aria-label="Search extracted records" placeholder="Search records, names, dates…" value={query} onChange={e => setQuery(e.target.value)} />{query && <button onClick={() => setQuery('')} aria-label="Clear search"><X size={14} /></button>}</div><span>Showing {shownRecords.length} of {matchedRecords.length} matches</span></div>
           {pageIssues.length > 0 && <details className="more-fields" open>
             <summary>Pages needing attention ({pageIssues.length})</summary>
@@ -443,7 +474,8 @@ export default function App() {
               })}</tbody></table>{matchedRecords.length > 100 && <div className="table-footer">Showing first 100 matches. Refine the search to narrow results.</div>}</div>}
         </section>}
       </> : <HistoryView entries={history} loading={loading} onRefresh={() => void runTask(loadHistory)}
-        onOpen={id => { setBatchId(id); setPage('dashboard') }} onResume={id => void runTask(() => resumeHistoryBatch(id))} />}
+        onOpen={id => { setBatchId(id); setPage('dashboard') }} onResume={entry => void runTask(() => resumeHistoryBatch(entry))}
+        onStop={id => void runTask(() => stopHistoryBatch(id))} />}
 
       {(error || message) && <div className={`toast ${error ? 'toast-error' : 'toast-success'}`} role={error ? 'alert' : 'status'}>{error ? <AlertCircle size={16} /> : <Check size={16} />}<span>{error || message}</span><button onClick={() => { setError(''); setMessage('') }} aria-label="Dismiss notification"><X size={15} /></button></div>}
     </main>
@@ -470,6 +502,11 @@ export default function App() {
 
 function Metric({ label, value }: { label: string; value: number }) { return <div className="metric"><span>{label}</span><b>{value}</b></div> }
 
-function HistoryView({ entries, loading, onRefresh, onOpen, onResume }: { entries: HistoryEntry[]; loading: boolean; onRefresh: () => void; onOpen: (id: string) => void; onResume: (id: string) => void }) {
-  return <section className="panel history-panel"><div className="history-heading"><div><p className="eyebrow">LOCAL BATCH RECORDS</p><h1>Batch history</h1><p>Recent extraction batches saved in this workspace.</p></div><button className="button button-outline" onClick={onRefresh} disabled={loading}><RefreshCw size={15} /> Refresh</button></div>{!entries.length ? <div className="history-empty"><History size={24} /><b>No batches yet</b><span>New extraction runs will appear here.</span></div> : <div className="history-table-wrap"><table className="history-table"><thead><tr><th>Created</th><th>Batch</th><th>Status</th><th>Pages</th><th>Completed</th><th>Failed</th><th></th></tr></thead><tbody>{entries.map(entry => <tr key={entry.id}><td>{new Date(`${entry.created_at.replace(' ', 'T')}Z`).toLocaleString()}</td><td><code>{entry.id.slice(0, 8)}</code></td><td><span className={`status-pill ${statusTone(entry.status)}`}>{entry.status}</span>{entry.status === 'paused_quota' || (entry.quota_events || 0) > 0 ? <span className="status-pill warn" title="A provider limit was reached">Quota limit</span> : null}</td><td>{entry.total}</td><td>{entry.complete + entry.unresolved}</td><td>{entry.failed}</td><td>{entry.status === 'paused_quota' && <button className="button button-outline small" onClick={() => onResume(entry.id)}><RefreshCw size={14} /> Resume</button>}<button className="button button-quiet small" onClick={() => onOpen(entry.id)}>Open batch <ArrowRight size={14} /></button></td></tr>)}</tbody></table></div>}</section>
+function HistoryView({ entries, loading, onRefresh, onOpen, onResume, onStop }: { entries: HistoryEntry[]; loading: boolean; onRefresh: () => void; onOpen: (id: string) => void; onResume: (entry: HistoryEntry) => void; onStop: (id: string) => void }) {
+  return <section className="panel history-panel"><div className="history-heading"><div><p className="eyebrow">LOCAL BATCH RECORDS</p><h1>Batch history</h1><p>Recent extraction batches saved in this workspace. Incomplete batches can be resumed here.</p></div><button className="button button-outline" onClick={onRefresh} disabled={loading}><RefreshCw size={15} /> Refresh</button></div>{!entries.length ? <div className="history-empty"><History size={24} /><b>No batches yet</b><span>New extraction runs will appear here.</span></div> : <div className="history-table-wrap"><table className="history-table"><thead><tr><th>Created</th><th>Batch</th><th>Status</th><th>Pages</th><th>Completed</th><th>Failed</th><th></th></tr></thead><tbody>{entries.map(entry => {
+    const active = ['queued', 'processing', 'waiting'].includes(entry.status)
+    const resumable = ['paused', 'paused_quota', 'cancelled'].includes(entry.status)
+      || (entry.status === 'partial' && entry.failed + entry.unresolved > 0)
+    return <tr key={entry.id}><td>{new Date(`${entry.created_at.replace(' ', 'T')}Z`).toLocaleString()}</td><td><code>{entry.id.slice(0, 8)}</code></td><td><span className={`status-pill ${statusTone(entry.status)}`}>{entry.status}</span>{entry.status === 'paused_quota' || (entry.quota_events || 0) > 0 ? <span className="status-pill warn" title="A provider limit was reached">Quota limit</span> : null}</td><td>{entry.total}</td><td>{entry.complete + entry.unresolved}</td><td>{entry.failed}</td><td>{active && <button className="button button-outline small" onClick={() => onStop(entry.id)}>Stop</button>}{resumable && <button className="button button-outline small" onClick={() => onResume(entry)}><RefreshCw size={14} /> Resume</button>}<button className="button button-quiet small" onClick={() => onOpen(entry.id)}>Open batch <ArrowRight size={14} /></button></td></tr>
+  })}</tbody></table></div>}</section>
 }
